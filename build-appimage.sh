@@ -10,7 +10,7 @@ dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 chmod 755 "$dir"
 mkdir -p "$here/dist"
-cp "$here/mixdial.py" "$here/data/$id.svg" "$dir/"
+cp "$here/mixdial.py" "$here/data/$id.svg" "$here/data/$id.png" "$dir/"
 cat > "$dir/AppRun" <<'RUN'
 #!/bin/sh
 # /usr/bin/python3 on purpose: a brew or pyenv python has no PyGObject
