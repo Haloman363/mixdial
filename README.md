@@ -1,0 +1,48 @@
+<p align="center"><img src="docs/assets/icon.svg" width="96" alt="Mixdial icon"></p>
+<h1 align="center">Mixdial</h1>
+<p align="center"><b>Make the ChatMix dial on your SteelSeries Arctis Nova 7 work on Linux.</b><br>
+<a href="https://mixdial.haloman.meme">Website</a> · <a href="https://github.com/Haloman363/mixdial/releases/latest">Download</a></p>
+<p align="center"><img src="docs/assets/main.png" width="360" alt="Mixdial window showing the game and chat balance"></p>
+
+## Install
+
+Download `Mixdial-x86_64.AppImage` from the [latest release](https://github.com/Haloman363/mixdial/releases/latest), then:
+
+```bash
+chmod +x Mixdial-x86_64.AppImage
+./Mixdial-x86_64.AppImage
+```
+
+It uses your system's Python, GTK 4, libadwaita 1.4+, PyGObject and pycairo, plus `pactl` (PipeWire or PulseAudio).
+
+| Distro | Dependencies |
+|--------|--------------|
+| Fedora (incl. Bazzite, Kinoite) | `sudo dnf install python3-gobject python3-cairo gtk4 libadwaita pulseaudio-utils` |
+| Ubuntu 24.04+, Debian 13+ | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pulseaudio-utils` |
+| Arch | `sudo pacman -S python-gobject python-cairo gtk4 libadwaita libpulse` |
+
+## Use
+
+1. In your game, or the system sound settings, send game audio to **Game**.
+2. In Discord (or other voice chat), set the output device to **Chat**.
+3. Turn the dial.
+
+Mixdial creates the two outputs if you don't already have them. Turn on **Start at login** to have it running all the time.
+
+If it says it has no permission to read the dial, press **Copy fix command** and run it in a terminal. It adds a udev rule.
+
+## Supported hardware
+
+Confirmed on the Arctis Nova 7, USB ID `1038:22a1`. Other variants are untested; open an issue with your `lsusb` line.
+
+## Develop
+
+```bash
+./mixdial.py --demo                        # no headset needed, never touches audio
+python3 -m unittest discover -s tests -v
+./build-appimage.sh                        # needs appimagetool
+```
+
+Pushing a `v*` tag builds the AppImage and publishes a release.
+
+MIT licensed. Not affiliated with or endorsed by SteelSeries.

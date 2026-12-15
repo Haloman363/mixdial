@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mixdial: the ChatMix dial, on Linux</title>
+<meta name="description" content="Make the ChatMix dial on the SteelSeries Arctis Nova 7 balance game and voice chat on Linux. A small, free AppImage.">
+<meta property="og:title" content="Mixdial">
+<meta property="og:description" content="The ChatMix dial, on Linux.">
+<meta property="og:image" content="https://mixdial.haloman.meme/assets/main.png">
+<meta property="og:url" content="https://mixdial.haloman.meme/">
+<link rel="canonical" href="https://mixdial.haloman.meme/">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<style>
+:root { --bg:#0b0c12; --surface:#141621; --line:#252838; --text:#f2f3fa; --muted:#9a9fb8; --game:#8c6bff; --chat:#2ee6a6; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin:0; background:var(--bg); color:var(--text); font:16px/1.6 system-ui,-apple-system,"Segoe UI",Cantarell,sans-serif; overflow-x:hidden;
+  background-image: radial-gradient(600px 420px at 15% 0%, #8c6bff26, transparent), radial-gradient(600px 420px at 85% 12%, #2ee6a61c, transparent); background-repeat:no-repeat; }
+.wrap { max-width:1040px; margin:0 auto; padding:0 20px; }
+a { color:var(--chat); }
+nav { display:flex; justify-content:space-between; align-items:center; padding:20px 0; }
+.brand { display:flex; gap:10px; align-items:center; color:var(--text); text-decoration:none; font-weight:800; }
+.brand img { width:32px; height:32px; }
+nav .links a { color:var(--muted); text-decoration:none; margin-left:22px; }
+nav .links a:hover { color:var(--text); }
+.hero { display:grid; grid-template-columns:1.1fr .9fr; gap:48px; align-items:center; padding:48px 0 64px; }
+h1 { font-size:clamp(2.4rem,6vw,4.2rem); line-height:1.05; letter-spacing:-.03em; margin:0 0 18px; }
+.grad { background:linear-gradient(90deg,var(--game),var(--chat)); -webkit-background-clip:text; background-clip:text; color:transparent; }
+.lead { color:var(--muted); font-size:1.15rem; margin:0 0 28px; max-width:34em; }
+.btns { display:flex; gap:12px; flex-wrap:wrap; }
+.btn { padding:13px 24px; border-radius:12px; font-weight:700; text-decoration:none; color:var(--text); border:1px solid var(--line); background:var(--surface); }
+.btn.primary { border:0; color:#0b0c12; background:linear-gradient(90deg,#a88fff,var(--chat)); }
+.btn:hover { filter:brightness(1.12); }
+.note { color:var(--muted); font-size:.88rem; margin-top:14px; }
+.shot img { width:100%; max-width:400px; display:block; margin:0 auto; border-radius:16px; border:1px solid var(--line); box-shadow:0 30px 80px #0009, 0 0 90px #8c6bff30; }
+.card { background:var(--surface); border:1px solid var(--line); border-radius:18px; padding:24px; }
+h2 { font-size:1.9rem; letter-spacing:-.02em; margin:64px 0 8px; }
+.sub { color:var(--muted); margin:0 0 24px; }
+.try { text-align:center; }
+.try output { display:block; font-size:2rem; font-weight:800; margin-bottom:12px; }
+.meter { display:grid; grid-template-columns:52px 1fr 52px; gap:12px; align-items:center; margin:10px 0; }
+.meter i { display:block; height:12px; border-radius:99px; background:var(--line); overflow:hidden; }
+.meter b { display:block; height:100%; width:100%; border-radius:99px; transition:width .08s; }
+#gb { background:var(--game); } #cb { background:var(--chat); }
+input[type=range] { width:100%; max-width:420px; margin-top:16px; accent-color:var(--game); }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
+.card h3 { margin:0 0 6px; font-size:1.05rem; }
+.card p { margin:0; color:var(--muted); font-size:.95rem; }
+pre { background:#07080c; border:1px solid var(--line); border-radius:14px; padding:18px 20px; overflow-x:auto; font:14px/1.8 ui-monospace,"JetBrains Mono",Menlo,monospace; }
+pre span { color:#6f7590; }
+footer { border-top:1px solid var(--line); margin-top:72px; padding:28px 0 48px; color:var(--muted); font-size:.9rem; }
+@media (max-width:780px) { .hero { grid-template-columns:1fr; padding-top:24px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="#"><img src="assets/icon.svg" alt="">Mixdial</a>
+    <div class="links"><a href="#install">Install</a><a href="https://github.com/Haloman363/mixdial">GitHub</a></div>
+  </nav>
+
+  <header class="hero">
+    <div>
+      <h1>Your ChatMix dial,<br><span class="grad">on Linux.</span></h1>
+      <p class="lead">Turn the dial on your SteelSeries Arctis Nova 7 to balance game audio against voice chat. No Windows, no vendor software.</p>
+      <div class="btns">
+        <a class="btn primary" href="https://github.com/Haloman363/mixdial/releases/latest">Download AppImage</a>
+        <a class="btn" href="https://github.com/Haloman363/mixdial">View source</a>
+      </div>
+      <p class="note">Free and open source. x86_64, GTK 4.</p>
+    </div>
+    <div class="shot"><img src="assets/main.png" alt="Mixdial window with a two-colour dial, game and chat sliders and options"></div>
+  </header>
+
+  <section class="card try">
+    <p class="sub">Try the dial</p>
+    <output id="label" for="dial">Balanced</output>
+    <div class="meter"><span>Game</span><i><b id="gb"></b></i><span id="gv">100%</span></div>
+    <div class="meter"><span>Chat</span><i><b id="cb"></b></i><span id="cv">100%</span></div>
+    <input id="dial" type="range" min="-100" max="100" value="0" aria-label="Demo ChatMix dial: left favours game, right favours chat">
+  </section>
+
+  <h2>Small and to the point</h2>
+  <p class="sub">One window, or none: it keeps working in the background.</p>
+  <div class="grid">
+    <div class="card"><h3>Live dial</h3><p>See the balance move as you turn it, or drag the sliders instead.</p></div>
+    <div class="card"><h3>On-screen popup</h3><p>A quick level readout that shows over your game.</p></div>
+    <div class="card"><h3>Sets up outputs</h3><p>Creates the Game and Chat audio devices if you don't have them.</p></div>
+    <div class="card"><h3>Starts at login</h3><p>Flip one switch and forget about it.</p></div>
+  </div>
+
+  <section id="install">
+    <h2>Install</h2>
+    <p class="sub">Download, make it executable, run it. Then point your game at "Game" and your voice chat at "Chat".</p>
+<pre>chmod +x Mixdial-x86_64.AppImage
+./Mixdial-x86_64.AppImage
+
+<span># needs your distro's GTK bindings, e.g. on Ubuntu:</span>
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pulseaudio-utils</pre>
+    <p class="note">Confirmed on USB ID 1038:22a1. Other Arctis variants are untested.</p>
+  </section>
+
+  <footer>MIT licensed. Not affiliated with or endorsed by SteelSeries. · <a href="https://github.com/Haloman363/mixdial/issues">Report an issue</a></footer>
+</div>
+<script>
+const dial = document.getElementById("dial");
+dial.addEventListener("input", () => {
+  const v = +dial.value, game = 100 - Math.max(v, 0), chat = 100 + Math.min(v, 0);
+  document.getElementById("gb").style.width = game + "%";
+  document.getElementById("cb").style.width = chat + "%";
+  document.getElementById("gv").textContent = game + "%";
+  document.getElementById("cv").textContent = chat + "%";
+  document.getElementById("label").textContent = v === 0 ? "Balanced" : v < 0 ? "Game +" + -v : "Chat +" + v;
+});
+</script>
+</body>
+</html>

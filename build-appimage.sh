@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build dist/Mixdial-x86_64.AppImage. Needs appimagetool on PATH (or $APPIMAGETOOL). Runs on the host's Python, GTK 4 and libadwaita.
+# ponytail: GTK is not bundled; bundle it if distros without libadwaita 1.4 must be supported.
+set -euo pipefail
+tool="${APPIMAGETOOL:-appimagetool}"
+command -v "$tool" >/dev/null || { echo "appimagetool not found: https://github.com/AppImage/appimagetool/releases" >&2; exit 1; }
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+id=io.github.haloman363.Mixdial
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+chmod 755 "$dir"
+mkdir -p "$here/dist"
+cp "$here/mixdial.py" "$here/data/$id.svg" "$dir/"
+cat > "$dir/AppRun" <<'RUN'
+#!/bin/sh
+# /usr/bin/python3 on purpose: a brew or pyenv python has no PyGObject
+exec /usr/bin/python3 "$APPDIR/mixdial.py" "$@"
+RUN
+chmod +x "$dir/AppRun"
+cat > "$dir/$id.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Mixdial
+Comment=Game / chat balance for your headset dial
+Exec=AppRun
+Icon=$id
+Categories=AudioVideo;Audio;
+Terminal=false
+X-AppImage-Version=$(python3 "$here/mixdial.py" --version | awk '{print $NF}')
+DESKTOP
+ARCH=x86_64 "$tool" "$dir" "$here/dist/Mixdial-x86_64.AppImage"
