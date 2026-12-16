@@ -21,7 +21,7 @@ cat > "$dir/$id.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Mixdial
-Comment=Game / chat balance for your headset dial
+Comment=Balance game audio against voice chat
 Exec=AppRun
 Icon=$id
 Categories=AudioVideo;Audio;

@@ -1,6 +1,7 @@
 <p align="center"><img src="docs/assets/icon.svg" width="96" alt="Mixdial icon"></p>
 <h1 align="center">Mixdial</h1>
-<p align="center"><b>Make the ChatMix dial on your SteelSeries Arctis Nova 7 work on Linux.</b><br>
+<p align="center"><b>Balance game audio against voice chat on Linux.</b><br>
+Built for the ChatMix dial on the SteelSeries Arctis Nova 7. Works with any headset or speakers.<br>
 <a href="https://mixdial.haloman.meme">Website</a> · <a href="https://github.com/Haloman363/mixdial/releases/latest">Download</a></p>
 <p align="center"><img src="docs/assets/main.png" width="360" alt="Mixdial window showing the game and chat balance"></p>
 
@@ -25,19 +26,20 @@ It uses your system's Python, GTK 4, libadwaita 1.5+, PyGObject and pycairo, plu
 
 1. In your game, or the system sound settings, send game audio to **Game**.
 2. In Discord (or other voice chat), set the output device to **Chat**.
-3. Turn the dial.
+3. Turn the dial, or drag the **Balance** slider.
 
 Each slider can control any output (pick it from the dropdown), has its own color and mute button, and snaps to ticks at 0, 25, 50, 75 and 100. Arrow keys move it 1% at a time.
 
 Options are asked on first launch and then live under the menu's **Preferences**. The same menu exports and imports your settings.
 
-Mixdial creates the two outputs if you don't already have them. Turn on **Start at login** (in Preferences) to have it running all the time.
+Mixdial creates the two outputs if you don't already have them. They play through the Arctis when it is plugged in, and through your default output when it isn't. Turn on **Start at login** (in Preferences) to have it running all the time.
 
 If it says it has no permission to read the dial, press **Copy fix command** and run it in a terminal. It adds a udev rule.
 
 ## Supported hardware
 
-Confirmed on the Arctis Nova 7, USB ID `1038:22a1`. Other variants are untested; open an issue with your `lsusb` line.
+- **Any headset or speakers:** the Game and Chat outputs, sliders, balance and mute are software only.
+- **Hardware dial:** confirmed on the Arctis Nova 7, USB ID `1038:22a1`. Other variants are untested; open an issue with your `lsusb` line.
 
 ## Develop
 

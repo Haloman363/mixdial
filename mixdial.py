@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mixdial: the SteelSeries Arctis Nova 7 ChatMix dial on Linux.
+"""Mixdial: game / chat balance on Linux. Built for the SteelSeries Arctis Nova 7 dial, works without it.
 
 GUI: ./mixdial.py    Start hidden: ./mixdial.py --background    Try without a headset: ./mixdial.py --demo
 
@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 if "--version" in sys.argv:
     print(f"Mixdial {VERSION}")
     sys.exit(0)
@@ -103,8 +103,18 @@ def list_sinks():
         return {}
 
 
-def plan_modules(sinks, modules, headset):
-    """pactl load-module argument lists needed so both channels exist and reach the headset.
+def pick_output(sinks, default):
+    """Where Game and Chat should be heard: the Arctis if present, else the default output."""
+    headset = next((s for s in sinks if HEADSET_MATCH in s), None)
+    if headset:
+        return headset
+    if default in sinks and default not in CHANNELS:  # a channel looped into itself would feed back
+        return default
+    return next((s for s in sinks if s.startswith(("alsa_output", "bluez_output"))), None)
+
+
+def plan_modules(sinks, modules, output):
+    """pactl argument lists needed so both channels exist and reach the output.
 
     Sinks somebody else set up (a PipeWire config, say) are left alone.
     """
@@ -112,54 +122,64 @@ def plan_modules(sinks, modules, headset):
     for sink, label in CHANNELS.items():
         ours = f"sink_name={sink} " in modules
         if sink not in sinks:
-            plan.append(["module-null-sink", f"sink_name={sink}", f"sink_properties=device.description={label}"])
+            plan.append(["load-module", "module-null-sink", f"sink_name={sink}",
+                         f"sink_properties=device.description={label}"])
             ours = True
-        if ours and headset and f"source={sink}.monitor " not in modules:
-            plan.append(["module-loopback", f"source={sink}.monitor", f"sink={headset}",
-                         "latency_msec=20", "sink_dont_move=true", "source_dont_move=true"])
+        if not (ours and output):
+            continue
+        loops = [line for line in modules.splitlines()
+                 if "module-loopback" in line and f"source={sink}.monitor " in line]
+        if any(f"sink={output} " in line for line in loops):
+            continue
+        plan.extend(["unload-module", line.split()[0]] for line in loops)  # it points at the old output
+        plan.append(["load-module", "module-loopback", f"source={sink}.monitor", f"sink={output}",
+                     "latency_msec=20", "sink_dont_move=true", "source_dont_move=true"])
     return plan
 
 
 def ensure_channels():
+    """Create or re-route the channels. True if anything changed."""
     sinks = [line.split("\t")[1] for line in pactl("list", "short", "sinks").splitlines() if "\t" in line]
     modules = pactl("list", "short", "modules").replace("\t", " ").replace("\n", " \n") + " "
-    headset = next((s for s in sinks if HEADSET_MATCH in s), None)
-    for args in plan_modules(sinks, modules, headset):
-        pactl("load-module", *args)
-
-
-def device_name(path, base="/sys/class/hidraw"):
-    """'Arctis Nova 7' for /dev/hidrawN, or '' if the kernel does not say."""
-    try:
-        text = Path(base, os.path.basename(path), "device/uevent").read_text()
-    except OSError:
-        return ""
-    m = re.search(r"^HID_NAME=(?:SteelSeries )?(.+)$", text, re.M)
-    return m.group(1).strip() if m else ""
+    plan = plan_modules(sinks, modules, pick_output(sinks, pactl("get-default-sink").strip()))
+    for args in plan:
+        pactl(*args)
+    return bool(plan)
 
 
 def watch_dial(on_state, on_dial):
-    """Blocking loop: report connection state and every dial change."""
+    """Blocking loop: keep the channels alive, report connection state and every dial change."""
+    shown = None
+
+    def check(state, name=""):
+        nonlocal shown
+        changed = ensure_channels()
+        if changed or (state, name) != shown:
+            shown = (state, name)
+            on_state(state, name)
+
     while True:
         path = find_hidraw()
         if not path:
-            on_state("searching")
+            check("searching")
             time.sleep(3)
             continue
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         except PermissionError:
-            on_state("denied")
+            check("denied")
             time.sleep(3)
             continue
         except OSError:
             time.sleep(2)
             continue
         try:
-            ensure_channels()
-            on_state("connected", device_name(path))
-            last = None
+            name = device_name(path)
+            last, checked = None, 0.0
             while True:
+                if time.monotonic() - checked > 5:  # the headset's audio can show up after its dial
+                    check("connected", name)
+                    checked = time.monotonic()
                 if not select.select([fd], [], [], 1.0)[0]:
                     continue
                 data = os.read(fd, 64)
@@ -186,7 +206,7 @@ def launch_command():
 
 
 def desktop_entry(command):
-    return ("[Desktop Entry]\nType=Application\nName=Mixdial\nComment=Game / chat balance for your headset dial\n"
+    return ("[Desktop Entry]\nType=Application\nName=Mixdial\nComment=Balance game audio against voice chat\n"
             f"Exec={command}\nIcon={APP_ID}\nCategories=AudioVideo;Audio;\nTerminal=false\n")
 
 
@@ -267,7 +287,7 @@ CSS = """
 .pill.ok { color: #2ee6a6; }
 .pill.bad { color: #ffb454; }
 """
-STATES = {"connected": ("●  USB connected", "ok"), "searching": ("○  Looking for USB receiver…", "bad"),
+STATES = {"connected": ("●  USB connected", "ok"), "searching": ("○  No dial found  ·  software controls", "idle"),
           "denied": ("!  No permission to read the dial", "bad")}
 
 
@@ -275,6 +295,11 @@ def mix_label(game, chat):
     if game == chat:
         return "Balanced"
     return f"Game +{game - chat}" if game > chat else f"Chat +{chat - game}"
+
+
+def split_balance(balance):
+    """(game, chat) percentages for a balance of -100 (all game) to 100 (all chat)."""
+    return 100 - max(balance, 0), 100 + min(balance, 0)
 
 
 def bar(pct, width=20):
@@ -285,7 +310,7 @@ def bar(pct, width=20):
 if Gtk:
     class Window(Adw.ApplicationWindow):
         def __init__(self, app):
-            super().__init__(application=app, title="Mixdial", default_width=460, default_height=820)
+            super().__init__(application=app, title="Mixdial", default_width=460, default_height=860)
             self.settings = app.settings
             self.values = {key: 100 for key in CHANNELS}
             self.muted = {key: False for key in CHANNELS}
@@ -322,6 +347,7 @@ if Gtk:
             self.pill = Gtk.Label(halign=Gtk.Align.CENTER, css_classes=["pill"])
 
             mixer = Adw.PreferencesGroup(title="Mixer", description="Turn the dial, or drag a slider")
+            mixer.add(self.balance_row())
             for key, label in CHANNELS.items():
                 mixer.add(self.channel_row(key, label))
 
@@ -342,6 +368,25 @@ if Gtk:
             self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
             self.apply_settings()
             self.set_state("searching")
+
+        def balance_row(self):
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -100, 100, 1)
+            scale.set_has_origin(False)  # a balance has no filled side
+            scale.update_property([Gtk.AccessibleProperty.LABEL], ["Game and chat balance"])
+            for value, text in ((-100, "Game"), (0, "Balanced"), (100, "Chat")):
+                scale.add_mark(value, Gtk.PositionType.BOTTOM, text)
+            self.balance = (scale, scale.connect("value-changed", self.on_balance))
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=14, margin_end=14,
+                          margin_top=10, margin_bottom=4)
+            box.append(Gtk.Label(label="Balance", xalign=0, css_classes=["heading"]))
+            box.append(scale)
+            return Adw.PreferencesRow(child=box, activatable=False)
+
+        def on_balance(self, scale):
+            for key, pct in zip(CHANNELS, split_balance(int(scale.get_value()))):
+                self.values[key] = pct
+                set_volume(self.target(key), pct)
+            self.sync()
 
         def channel_row(self, key, label):
             title = Gtk.Label(label=label, width_chars=5, xalign=0, css_classes=["heading"])
@@ -517,8 +562,7 @@ if Gtk:
             self.pill.set_label(f"{text}  ·  {name}" if name else text)
             self.pill.set_css_classes(["pill", cls])
             self.banner.set_revealed(state == "denied")
-            if state == "connected":
-                self.refresh()
+            self.refresh()
 
         def refresh(self):
             self.fill_pickers()
@@ -533,6 +577,10 @@ if Gtk:
         def sync(self):
             """Show self.values and self.muted without writing them back to the audio server."""
             colors = self.settings["colors"]
+            scale, handler = self.balance
+            scale.handler_block(handler)
+            scale.set_value(self.values["chat_output"] - self.values["game_output"])
+            scale.handler_unblock(handler)
             for key, (scale, handler) in self.sliders.items():
                 scale.handler_block(handler)
                 scale.set_value(self.values[key])

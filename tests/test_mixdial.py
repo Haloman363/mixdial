@@ -30,7 +30,7 @@ class Tests(unittest.TestCase):
 
     def test_creates_missing_channels(self):
         plan = m.plan_modules([], " ", "alsa_output.Arctis_Nova_7")
-        self.assertEqual([p[0] for p in plan], ["module-null-sink", "module-loopback"] * 2)
+        self.assertEqual([p[1] for p in plan], ["module-null-sink", "module-loopback"] * 2)
 
     def test_leaves_existing_channels_alone(self):
         self.assertEqual(m.plan_modules(["game_output", "chat_output"], " ", "headset"), [])
@@ -38,7 +38,7 @@ class Tests(unittest.TestCase):
     def test_restores_loopback_for_own_sink(self):
         modules = "1 module-null-sink sink_name=game_output x \n"
         plan = m.plan_modules(["game_output", "chat_output"], modules, "headset")
-        self.assertEqual([p[:2] for p in plan], [["module-loopback", "source=game_output.monitor"]])
+        self.assertEqual([p[1:3] for p in plan], [["module-loopback", "source=game_output.monitor"]])
 
     def test_labels_and_launcher(self):
         self.assertEqual(m.mix_label(100, 100), "Balanced")
@@ -54,6 +54,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(s["targets"], {"game_output": "game_output", "chat_output": "music_output"})
         self.assertNotIn("evil", s)
         self.assertEqual(m.clean_settings([1]), m.clean_settings({}))
+
+    def test_moves_loopback_when_output_changes(self):
+        modules = ("1 module-null-sink sink_name=game_output x \n"
+                   "2 module-loopback source=game_output.monitor sink=speakers x \n")
+        sinks = ["game_output", "chat_output"]
+        self.assertEqual(m.plan_modules(sinks, modules, "speakers"), [])
+        plan = m.plan_modules(sinks, modules, "headset")
+        self.assertEqual(plan[0], ["unload-module", "2"])
+        self.assertIn("sink=headset", plan[1])
+
+    def test_output_without_a_headset(self):
+        sinks = ["game_output", "alsa_output.speakers", "x.Arctis_Nova_7"]
+        self.assertEqual(m.pick_output(sinks, "alsa_output.speakers"), "x.Arctis_Nova_7")
+        self.assertEqual(m.pick_output(sinks[:2], "game_output"), "alsa_output.speakers")
+        self.assertIsNone(m.pick_output(["game_output"], "game_output"))
+
+    def test_balance(self):
+        self.assertEqual(m.split_balance(0), (100, 100))
+        self.assertEqual(m.split_balance(-60), (100, 40))
+        self.assertEqual(m.split_balance(100), (0, 100))
 
 
 if __name__ == "__main__":
