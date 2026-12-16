@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build dist/Mixdial-x86_64.AppImage. Needs appimagetool on PATH (or $APPIMAGETOOL). Runs on the host's Python, GTK 4 and libadwaita.
-# ponytail: GTK is not bundled; bundle it if distros without libadwaita 1.4 must be supported.
+# ponytail: GTK is not bundled; bundle it if distros without libadwaita 1.5 must be supported.
 set -euo pipefail
 tool="${APPIMAGETOOL:-appimagetool}"
 command -v "$tool" >/dev/null || { echo "appimagetool not found: https://github.com/AppImage/appimagetool/releases" >&2; exit 1; }
@@ -28,4 +28,7 @@ Categories=AudioVideo;Audio;
 Terminal=false
 X-AppImage-Version=$(python3 "$here/mixdial.py" --version | awk '{print $NF}')
 DESKTOP
-ARCH=x86_64 "$tool" "$dir" "$here/dist/Mixdial-x86_64.AppImage"
+# -u lets Gear Lever and AppImageUpdate find new releases; the .zsync lands in the current directory
+cd "$here/dist"
+ARCH=x86_64 "$tool" -u "gh-releases-zsync|Haloman363|mixdial|latest|Mixdial-x86_64.AppImage.zsync" \
+    "$dir" Mixdial-x86_64.AppImage

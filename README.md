@@ -13,7 +13,7 @@ chmod +x Mixdial-x86_64.AppImage
 ./Mixdial-x86_64.AppImage
 ```
 
-It uses your system's Python, GTK 4, libadwaita 1.4+, PyGObject and pycairo, plus `pactl` (PipeWire or PulseAudio).
+It uses your system's Python, GTK 4, libadwaita 1.5+, PyGObject and pycairo, plus `pactl` (PipeWire or PulseAudio).
 
 | Distro | Dependencies |
 |--------|--------------|
@@ -27,7 +27,11 @@ It uses your system's Python, GTK 4, libadwaita 1.4+, PyGObject and pycairo, plu
 2. In Discord (or other voice chat), set the output device to **Chat**.
 3. Turn the dial.
 
-Mixdial creates the two outputs if you don't already have them. Turn on **Start at login** to have it running all the time.
+Each slider can control any output (pick it from the dropdown), has its own color and mute button, and snaps to ticks at 0, 25, 50, 75 and 100. Arrow keys move it 1% at a time.
+
+Options are asked on first launch and then live under the menu's **Preferences**. The same menu exports and imports your settings.
+
+Mixdial creates the two outputs if you don't already have them. Turn on **Start at login** (in Preferences) to have it running all the time.
 
 If it says it has no permission to read the dial, press **Copy fix command** and run it in a terminal. It adds a udev rule.
 

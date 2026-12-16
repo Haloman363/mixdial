@@ -45,6 +45,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(m.mix_label(40, 100), "Chat +60")
         self.assertIn('Exec="/a b.AppImage" --background\n', m.desktop_entry('"/a b.AppImage" --background'))
 
+    def test_settings_reject_junk(self):
+        s = m.clean_settings({"popup": "no", "background": False, "evil": 1,
+                              "colors": {"game_output": "red; } *{", "chat_output": "#112233"},
+                              "targets": {"game_output": "--help", "chat_output": "music_output"}})
+        self.assertEqual((s["popup"], s["background"]), (True, False))
+        self.assertEqual(s["colors"], {"game_output": "#8c6bff", "chat_output": "#112233"})
+        self.assertEqual(s["targets"], {"game_output": "game_output", "chat_output": "music_output"})
+        self.assertNotIn("evil", s)
+        self.assertEqual(m.clean_settings([1]), m.clean_settings({}))
+
 
 if __name__ == "__main__":
     unittest.main()

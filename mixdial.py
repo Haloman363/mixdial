@@ -7,6 +7,7 @@ Protocol (USB interface 5, confirmed on VID:PID 1038:22A1): each report is
 [0x45, game_0_100, chat_0_100, ...padding].
 """
 import json
+import math
 import os
 import re
 import select
@@ -16,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 if "--version" in sys.argv:
     print(f"Mixdial {VERSION}")
     sys.exit(0)
@@ -26,6 +27,8 @@ SITE = "https://mixdial.haloman.meme"
 VENDOR_PRODUCT = "1038:22A1"
 CHANNELS = {"game_output": "Game", "chat_output": "Chat"}
 HEADSET_MATCH = "Arctis_Nova_7"
+COLORS = {"game_output": "#8c6bff", "chat_output": "#2ee6a6"}
+PRESETS = (0, 25, 50, 75, 100)  # slider ticks
 UDEV_FIX = ("echo 'KERNEL==\"hidraw*\", ATTRS{idVendor}==\"1038\", ATTRS{idProduct}==\"22a1\", TAG+=\"uaccess\"' "
             "| sudo tee /etc/udev/rules.d/70-mixdial.rules && sudo udevadm control --reload && sudo udevadm trigger")
 DEMO = "--demo" in sys.argv  # fake dial values; never touches audio or the device
@@ -82,6 +85,24 @@ def set_volume(sink, pct):
     pactl("set-sink-volume", sink, f"{pct}%")
 
 
+def get_mute(sink):
+    return "yes" in pactl("get-sink-mute", sink)
+
+
+def set_mute(sink, on):
+    pactl("set-sink-mute", sink, "1" if on else "0")
+
+
+def list_sinks():
+    """{sink name: human description} for every output."""
+    if DEMO:
+        return {"game_output": "Game", "chat_output": "Chat", "music_output": "Music"}
+    try:
+        return {s["name"]: s.get("description") or s["name"] for s in json.loads(pactl("-f", "json", "list", "sinks"))}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
 def plan_modules(sinks, modules, headset):
     """pactl load-module argument lists needed so both channels exist and reach the headset.
 
@@ -107,6 +128,16 @@ def ensure_channels():
         pactl("load-module", *args)
 
 
+def device_name(path, base="/sys/class/hidraw"):
+    """'Arctis Nova 7' for /dev/hidrawN, or '' if the kernel does not say."""
+    try:
+        text = Path(base, os.path.basename(path), "device/uevent").read_text()
+    except OSError:
+        return ""
+    m = re.search(r"^HID_NAME=(?:SteelSeries )?(.+)$", text, re.M)
+    return m.group(1).strip() if m else ""
+
+
 def watch_dial(on_state, on_dial):
     """Blocking loop: report connection state and every dial change."""
     while True:
@@ -126,7 +157,7 @@ def watch_dial(on_state, on_dial):
             continue
         try:
             ensure_channels()
-            on_state("connected")
+            on_state("connected", device_name(path))
             last = None
             while True:
                 if not select.select([fd], [], [], 1.0)[0]:
@@ -168,13 +199,48 @@ def write_launcher(path, command):
     path.write_text(desktop_entry(command))
 
 
-def load_settings():
-    base = {"popup": True, "background": True}
-    try:
-        base.update(json.loads(SETTINGS.read_text()))
-    except (OSError, ValueError):
-        pass
+def clean_settings(raw):
+    """Defaults overlaid with whatever in raw is valid. raw may come from an imported file."""
+    base = {"popup": True, "background": True, "setup_done": False,
+            "colors": dict(COLORS), "targets": {key: key for key in CHANNELS}}
+    if not isinstance(raw, dict):
+        return base
+    for key in ("popup", "background", "setup_done"):
+        if isinstance(raw.get(key), bool):
+            base[key] = raw[key]
+    # colors end up in CSS and targets in pactl arguments, so both are checked
+    for group, pattern in (("colors", r"#[0-9a-fA-F]{6}"), ("targets", r"[A-Za-z0-9_][\w.:+-]*")):
+        values = raw.get(group)
+        for key in CHANNELS:
+            value = values.get(key) if isinstance(values, dict) else None
+            if isinstance(value, str) and re.fullmatch(pattern, value):
+                base[group][key] = value
     return base
+
+
+def load_settings():
+    try:
+        return clean_settings(json.loads(SETTINGS.read_text()))
+    except (OSError, ValueError):
+        return clean_settings({})
+
+
+def save_settings(settings):
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings, indent=2))
+    tmp.replace(SETTINGS)
+
+
+def set_autostart(on):
+    if on:
+        write_launcher(AUTOSTART, f"{launch_command()} --background")
+    else:
+        AUTOSTART.unlink(missing_ok=True)
+
+
+def rgb(color):
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
 
 # ---- window ------------------------------------------------------------------
@@ -185,26 +251,23 @@ try:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     gi.require_foreign("cairo")
-    from gi.repository import Adw, Gdk, Gio,GLib, Gtk, Pango, PangoCairo
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-    assert hasattr(Adw, "ToolbarView")  # libadwaita 1.4+
+    assert hasattr(Adw, "PreferencesDialog")  # libadwaita 1.5+
 except (ImportError, ValueError, AssertionError) as e:
     Gtk = None
-    MISSING = (f"Mixdial needs PyGObject, pycairo, GTK 4 and libadwaita 1.4+ ({e or 'libadwaita is too old'}).\n"
+    MISSING = (f"Mixdial needs PyGObject, pycairo, GTK 4 and libadwaita 1.5+ ({e or 'libadwaita is too old'}).\n"
                "  Fedora:        sudo dnf install python3-gobject python3-cairo gtk4 libadwaita\n"
                "  Debian/Ubuntu: sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1\n"
                "  Arch:          sudo pacman -S python-gobject python-cairo gtk4 libadwaita")
 
-GAME_RGB, CHAT_RGB = (0.55, 0.42, 1.0), (0.18, 0.90, 0.65)
 CSS = """
 .dial-title { font-size: 2.1rem; font-weight: 800; letter-spacing: -0.02em; }
 .pill { padding: 4px 14px; border-radius: 999px; background: alpha(currentColor, 0.08); font-weight: 600; }
 .pill.ok { color: #2ee6a6; }
 .pill.bad { color: #ffb454; }
-scale.game highlight { background: #8c6bff; }
-scale.chat highlight { background: #2ee6a6; }
 """
-STATES = {"connected": ("●  Headset connected", "ok"), "searching": ("○  Looking for headset…", "bad"),
+STATES = {"connected": ("●  USB connected", "ok"), "searching": ("○  Looking for USB receiver…", "bad"),
           "denied": ("!  No permission to read the dial", "bad")}
 
 
@@ -224,18 +287,23 @@ if Gtk:
         def __init__(self, app):
             super().__init__(application=app, title="Mixdial", default_width=460, default_height=820)
             self.settings = app.settings
-            self.values = {"game_output": 100, "chat_output": 100}
-            self.sliders = {}
+            self.values = {key: 100 for key in CHANNELS}
+            self.muted = {key: False for key in CHANNELS}
+            self.sliders, self.mutes, self.pickers, self.color_buttons, self.titles = {}, {}, {}, {}, {}
+            self.sinks = []  # names in the order the dropdowns show them
 
             css = Gtk.CssProvider()
             css.load_from_string(CSS)
-            Gtk.StyleContext.add_provider_for_display(self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.color_css = Gtk.CssProvider()
+            for provider in (css, self.color_css):
+                Gtk.StyleContext.add_provider_for_display(
+                    self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
             menu = Gio.Menu()
-            menu.append("Add to application menu", "app.install")
-            menu.append("Website", "app.website")
-            menu.append("About Mixdial", "app.about")
-            menu.append("Quit", "app.quit")
+            for label, action in (("Preferences", "preferences"), ("Export settings…", "export"),
+                                  ("Import settings…", "import"), ("Add to application menu", "install"),
+                                  ("Website", "website"), ("About Mixdial", "about"), ("Quit", "quit")):
+                menu.append(label, f"app.{action}")
             header = Adw.HeaderBar()
             header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True))
 
@@ -245,32 +313,21 @@ if Gtk:
             self.dial = Gtk.DrawingArea(content_width=280, content_height=270)
             self.dial.set_draw_func(self.draw)
             self.dial.update_property([Gtk.AccessibleProperty.LABEL], ["Game and chat balance"])
+
+            self.mix = Gtk.Label(css_classes=["dial-title"])
+            self.levels = Gtk.Label(use_markup=True, css_classes=["heading"])
+            readout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            readout.append(self.mix)
+            readout.append(self.levels)
             self.pill = Gtk.Label(halign=Gtk.Align.CENTER, css_classes=["pill"])
 
             mixer = Adw.PreferencesGroup(title="Mixer", description="Turn the dial, or drag a slider")
-            for sink, label in CHANNELS.items():
-                scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-                scale.set_hexpand(True)
-                scale.add_css_class(label.lower())
-                scale.update_property([Gtk.AccessibleProperty.LABEL], [f"{label} volume"])
-                handler = scale.connect("value-changed", self.on_slider, sink)
-                box = Gtk.Box(spacing=12, margin_start=14, margin_end=8, margin_top=4, margin_bottom=4)
-                box.append(Gtk.Label(label=label, width_chars=5, xalign=0, css_classes=["heading"]))
-                box.append(scale)
-                mixer.add(Adw.PreferencesRow(child=box, activatable=False))
-                self.sliders[sink] = (scale, handler)
-
-            options = Adw.PreferencesGroup(title="Options")
-            self.switch(options, "On-screen popup", "Show the balance when you turn the dial",
-                        self.settings["popup"], lambda on: self.save("popup", on))
-            self.switch(options, "Keep running when closed", "The dial keeps working with the window shut",
-                        self.settings["background"], lambda on: self.save("background", on))
-            self.switch(options, "Start at login", "Starts hidden, in the background",
-                        AUTOSTART.exists(), self.set_autostart)
+            for key, label in CHANNELS.items():
+                mixer.add(self.channel_row(key, label))
 
             body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
                            margin_start=16, margin_end=16, margin_bottom=24)
-            for w in (self.dial, self.pill, mixer, options):
+            for w in (self.dial, readout, self.pill, mixer):
                 body.append(w)
 
             view = Adw.ToolbarView()
@@ -283,24 +340,166 @@ if Gtk:
 
             self.connect("close-request", self.on_close)
             self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
+            self.apply_settings()
             self.set_state("searching")
-            self.refresh()
 
-        def switch(self, group, title, subtitle, active, apply):
-            row = Adw.SwitchRow(title=title, subtitle=subtitle, active=active)
-            row.connect("notify::active", lambda r, _: apply(r.get_active()))
-            group.add(row)
+        def channel_row(self, key, label):
+            title = Gtk.Label(label=label, width_chars=5, xalign=0, css_classes=["heading"])
+            picker = Gtk.DropDown(hexpand=True, tooltip_text=f"Output the {label} slider controls")
+            picker.update_property([Gtk.AccessibleProperty.LABEL], [f"{label} output"])
+            picker_handler = picker.connect("notify::selected", self.on_target, key)
+            color = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False), tooltip_text=f"{label} color")
+            color_handler = color.connect("notify::rgba", self.on_color, key)
+            mute = Gtk.ToggleButton(tooltip_text=f"Mute {label}")
+            mute.update_property([Gtk.AccessibleProperty.LABEL], [f"Mute {label}"])
+            mute_handler = mute.connect("toggled", self.on_mute, key)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            scale.add_css_class(label.lower())
+            scale.update_property([Gtk.AccessibleProperty.LABEL], [f"{label} volume"])
+            for preset in PRESETS:  # GTK snaps to these; arrow keys give single steps
+                scale.add_mark(preset, Gtk.PositionType.BOTTOM, str(preset))
+            handler = scale.connect("value-changed", self.on_slider, key)
+
+            top = Gtk.Box(spacing=8)
+            for w in (title, picker, color, mute):
+                top.append(w)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                          margin_start=14, margin_end=14, margin_top=10, margin_bottom=4)
+            box.append(top)
+            box.append(scale)
+            self.titles[key] = title
+            self.sliders[key] = (scale, handler)
+            self.mutes[key] = (mute, mute_handler)
+            self.pickers[key] = (picker, picker_handler)
+            self.color_buttons[key] = (color, color_handler)
+            return Adw.PreferencesRow(child=box, activatable=False)
+
+        def target(self, key):
+            return self.settings["targets"][key]
 
         def save(self, key, value):
             self.settings[key] = value
-            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps(self.settings))
+            save_settings(self.settings)
 
-        def set_autostart(self, on):
-            if on:
-                write_launcher(AUTOSTART, f"{launch_command()} --background")
-            else:
-                AUTOSTART.unlink(missing_ok=True)
+        def option_rows(self):
+            group = Adw.PreferencesGroup()
+            for title, subtitle, active, apply in (
+                    ("On-screen popup", "Show the balance when you turn the dial",
+                     self.settings["popup"], lambda on: self.save("popup", on)),
+                    ("Keep running when closed", "The dial keeps working with the window shut",
+                     self.settings["background"], lambda on: self.save("background", on)),
+                    ("Start at login", "Starts hidden, in the background", AUTOSTART.exists(), set_autostart)):
+                row = Adw.SwitchRow(title=title, subtitle=subtitle, active=active)
+                row.connect("notify::active", lambda r, _, apply=apply: apply(r.get_active()))
+                group.add(row)
+            return group
+
+        def preferences(self, first_run=False):
+            page = Adw.PreferencesPage()
+            group = self.option_rows()
+            page.add(group)
+            dialog = Adw.PreferencesDialog(title="Welcome to Mixdial" if first_run else "Preferences",
+                                           search_enabled=False, content_width=440,
+                                           content_height=460 if first_run else 320)
+            if first_run:
+                group.set_description("Pick how Mixdial should behave. You can change these later in the menu.")
+                done = Gtk.Button(label="Done", halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])
+                done.connect("clicked", lambda _: dialog.close())
+                last = Adw.PreferencesGroup()
+                last.add(done)
+                page.add(last)
+                dialog.connect("closed", lambda _: self.save("setup_done", True))
+            dialog.add(page)
+            dialog.present(self)
+
+        def apply_settings(self):
+            """Push self.settings into the colors, dropdowns and sliders."""
+            colors = self.settings["colors"]
+            self.color_css.load_from_string("".join(
+                f"scale.{label.lower()} highlight {{ background: {colors[key]}; }}"
+                for key, label in CHANNELS.items()))
+            for key, (button, handler) in self.color_buttons.items():
+                value = Gdk.RGBA()
+                value.parse(colors[key])
+                button.handler_block(handler)
+                button.set_rgba(value)
+                button.handler_unblock(handler)
+            self.refresh()
+
+        def fill_pickers(self):
+            sinks = list_sinks()
+            for key in CHANNELS:  # keep a saved output selectable while it is unplugged
+                sinks.setdefault(self.target(key), f"{self.target(key)} (not connected)")
+            self.sinks = list(sinks)
+            for key, (picker, handler) in self.pickers.items():
+                picker.handler_block(handler)
+                model = picker.get_model()
+                shown = [model.get_string(i) for i in range(model.get_n_items())] if model else []
+                if shown != list(sinks.values()):
+                    picker.set_model(Gtk.StringList.new(list(sinks.values())))
+                picker.set_selected(self.sinks.index(self.target(key)))
+                picker.handler_unblock(handler)
+
+        def on_target(self, picker, _, key):
+            index = picker.get_selected()
+            if index >= len(self.sinks):
+                return
+            new, old = self.sinks[index], self.target(key)
+            if new == old:
+                return
+            if self.muted[key]:
+                set_mute(old, False)  # do not leave an output muted that no button shows
+            for other in CHANNELS:  # two sliders on one output would fight, so swap
+                if other != key and self.target(other) == new:
+                    self.settings["targets"][other] = old
+            self.settings["targets"][key] = new
+            save_settings(self.settings)
+            self.refresh()
+
+        def on_color(self, button, _, key):
+            c = button.get_rgba()
+            self.settings["colors"][key] = "#" + "".join(f"{round(v * 255):02x}" for v in (c.red, c.green, c.blue))
+            save_settings(self.settings)
+            self.apply_settings()
+
+        def on_mute(self, button, key):
+            self.muted[key] = button.get_active()
+            set_mute(self.target(key), self.muted[key])
+            self.sync()
+
+        def export_settings(self):
+            def done(dialog, result):
+                try:
+                    path = dialog.save_finish(result).get_path()
+                    Path(path).write_text(json.dumps({**self.settings, "autostart": AUTOSTART.exists()}, indent=2))
+                    text = "Settings exported"
+                except GLib.Error:
+                    return  # cancelled
+                except (OSError, TypeError) as e:
+                    text = f"Export failed: {e}"
+                self.toasts.add_toast(Adw.Toast(title=text))
+
+            Gtk.FileDialog(initial_name="mixdial-settings.json").save(self, None, done)
+
+        def import_settings(self):
+            def done(dialog, result):
+                try:
+                    raw = json.loads(Path(dialog.open_finish(result).get_path()).read_text())
+                    if not isinstance(raw, dict) or not {"popup", "colors", "targets"} & raw.keys():
+                        raise ValueError("not a Mixdial settings file")
+                except GLib.Error:
+                    return  # cancelled
+                except (OSError, TypeError, ValueError) as e:
+                    self.toasts.add_toast(Adw.Toast(title=f"Import failed: {e}"))
+                    return
+                self.settings.update(clean_settings(raw), setup_done=True)
+                save_settings(self.settings)
+                if isinstance(raw.get("autostart"), bool):
+                    set_autostart(raw["autostart"])
+                self.apply_settings()
+                self.toasts.add_toast(Adw.Toast(title="Settings imported"))
+
+            Gtk.FileDialog().open(self, None, done)
 
         def on_close(self, _):
             if self.settings["background"]:
@@ -313,33 +512,46 @@ if Gtk:
             self.get_clipboard().set(UDEV_FIX)
             self.toasts.add_toast(Adw.Toast(title="Copied. Paste it into a terminal."))
 
-        def set_state(self, state):
+        def set_state(self, state, name=""):
             text, cls = STATES[state]
-            self.pill.set_label(text)
+            self.pill.set_label(f"{text}  ·  {name}" if name else text)
             self.pill.set_css_classes(["pill", cls])
             self.banner.set_revealed(state == "denied")
             if state == "connected":
                 self.refresh()
 
         def refresh(self):
-            for sink in CHANNELS:
-                pct = get_volume(sink)
+            self.fill_pickers()
+            for key in CHANNELS:
+                pct = get_volume(self.target(key))
                 if pct is not None:
-                    self.values[sink] = min(pct, 100)
+                    self.values[key] = min(pct, 100)
+                if not DEMO:
+                    self.muted[key] = get_mute(self.target(key))
             self.sync()
 
         def sync(self):
-            """Show self.values without writing them back to the audio server."""
-            for sink, (scale, handler) in self.sliders.items():
+            """Show self.values and self.muted without writing them back to the audio server."""
+            colors = self.settings["colors"]
+            for key, (scale, handler) in self.sliders.items():
                 scale.handler_block(handler)
-                scale.set_value(self.values[sink])
+                scale.set_value(self.values[key])
                 scale.handler_unblock(handler)
+                button, mute_handler = self.mutes[key]
+                button.handler_block(mute_handler)
+                button.set_active(self.muted[key])
+                button.set_icon_name("audio-volume-muted-symbolic" if self.muted[key] else "audio-volume-high-symbolic")
+                button.handler_unblock(mute_handler)
+            self.mix.set_label(mix_label(self.values["game_output"], self.values["chat_output"]))
+            self.levels.set_label("    ".join(
+                f'<span color="{colors[key]}">{label} {"muted" if self.muted[key] else f"{self.values[key]}%"}</span>'
+                for key, label in CHANNELS.items()))
             self.dial.queue_draw()
 
-        def on_slider(self, scale, sink):
-            self.values[sink] = int(scale.get_value())
-            set_volume(sink, self.values[sink])
-            self.dial.queue_draw()
+        def on_slider(self, scale, key):
+            self.values[key] = int(scale.get_value())
+            set_volume(self.target(key), self.values[key])
+            self.sync()
 
         def draw(self, area, cr, w, h):
             game, chat = self.values["game_output"], self.values["chat_output"]
@@ -349,27 +561,29 @@ if Gtk:
             cr.set_line_width(18)
             cr.set_line_cap(1)  # round
             # game fills the left half upward, chat mirrors it on the right
-            for pct, rgb, start, sign in ((game, GAME_RGB, 100, 1), (chat, CHAT_RGB, 80, -1)):
+            for key, start, sign in (("game_output", 100, 1), ("chat_output", 80, -1)):
+                pct = self.values[key]
                 arc = cr.arc if sign > 0 else cr.arc_negative
                 cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.10)
                 cr.new_sub_path()
                 arc(cx, cy, r, start * rad, (start + sign * 160) * rad)
                 cr.stroke()
                 if pct:
-                    cr.set_source_rgb(*rgb)
+                    cr.set_source_rgba(*rgb(self.settings["colors"][key]), 0.25 if self.muted[key] else 1)
                     cr.new_sub_path()
                     arc(cx, cy, r, start * rad, (start + sign * 160 * pct / 100) * rad)
                     cr.stroke()
-            for text, font, y, rgba in (
-                    (mix_label(game, chat), "Sans Bold 22", -14, (fg.red, fg.green, fg.blue, 1)),
-                    (f"Game {game}%", "Sans Bold 13", 26, (*GAME_RGB, 1)),
-                    (f"Chat {chat}%", "Sans Bold 13", 48, (*CHAT_RGB, 1))):
-                layout = area.create_pango_layout(text)
-                layout.set_font_description(Pango.FontDescription(font))
-                tw, th = layout.get_pixel_size()
-                cr.set_source_rgba(*rgba)
-                cr.move_to(cx - tw / 2, cy + y - th / 2)
-                PangoCairo.show_layout(cr, layout)
+            # the knob from the logo; its pointer leans toward the louder side
+            knob = r * 0.49
+            cr.set_source_rgb(*rgb("#f4f5fb"))
+            cr.arc(cx, cy, knob, 0, 360 * rad)
+            cr.fill()
+            angle = (-90 + (chat - game) * 1.35) * rad
+            cr.set_source_rgb(*rgb("#171a27"))
+            cr.set_line_width(knob * 0.32)
+            cr.move_to(cx, cy)
+            cr.line_to(cx + knob * 0.79 * math.cos(angle), cy + knob * 0.79 * math.sin(angle))
+            cr.stroke()
 
 
     class App(Adw.Application):
@@ -388,37 +602,52 @@ if Gtk:
                 icons.add_search_path(str(folder))
             Gtk.Window.set_default_icon_name(APP_ID)
             for name, run in (("quit", self.quit), ("install", self.install), ("about", self.about),
+                              ("preferences", lambda: self.show_window().preferences()),
+                              ("export", lambda: self.show_window().export_settings()),
+                              ("import", lambda: self.show_window().import_settings()),
                               ("website", lambda: Gtk.UriLauncher(uri=SITE).launch(self.win, None, None))):
                 action = Gio.SimpleAction.new(name, None)
                 action.connect("activate", lambda *_, run=run: run())
                 self.add_action(action)
             self.set_accels_for_action("app.quit", ["<Control>q"])
 
+        def show_window(self):
+            self.win.present()
+            return self.win
+
+        def first_run(self):
+            if not self.settings["setup_done"]:
+                self.win.preferences(first_run=True)
+
         def do_activate(self):
             if self.win:
+                if not self.win.get_visible():
+                    self.win.present()
+                    self.first_run()
                 self.win.present()
                 return
             self.win = Window(self)
             if "--background" not in sys.argv:
                 self.win.present()
+                self.first_run()
             if AUTOSTART.exists() and not DEMO:  # the AppImage may have moved since the last launch
                 write_launcher(AUTOSTART, f"{launch_command()} --background")
             if DEMO:
-                self.win.set_state("connected")
+                self.win.set_state("connected", "Arctis Nova 7")
                 self.on_dial(100, 62)
             else:
                 threading.Thread(target=watch_dial, daemon=True, args=(
-                    lambda s: GLib.idle_add(self.on_state, s),
+                    lambda *a: GLib.idle_add(self.on_state, *a),
                     lambda g, c: GLib.idle_add(self.on_dial, g, c))).start()
             if SHOT:
                 GLib.timeout_add_seconds(2, self.shoot)
 
-        def on_state(self, state):
-            self.win.set_state(state)
+        def on_state(self, state, name=""):
+            self.win.set_state(state, name)
 
         def on_dial(self, game, chat):
-            set_volume("game_output", game)
-            set_volume("chat_output", chat)
+            set_volume(self.win.target("game_output"), game)
+            set_volume(self.win.target("chat_output"), chat)
             self.win.values.update(game_output=game, chat_output=chat)
             self.win.sync()
             if self.settings["popup"] and not DEMO:
