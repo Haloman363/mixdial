@@ -14,12 +14,12 @@ chmod +x Mixdial-x86_64.AppImage
 ./Mixdial-x86_64.AppImage
 ```
 
-It uses your system's Python, GTK 4, libadwaita 1.5+, PyGObject and pycairo, plus `pactl` (PipeWire or PulseAudio).
+It uses your system's Python, GTK 4, libadwaita 1.5+, PyGObject and pycairo, plus `libpulse` (it talks to PipeWire or PulseAudio).
 
 | Distro | Dependencies |
 |--------|--------------|
-| Fedora (incl. Bazzite, Kinoite) | `sudo dnf install python3-gobject python3-cairo gtk4 libadwaita pulseaudio-utils` |
-| Ubuntu 24.04+, Debian 13+ | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pulseaudio-utils` |
+| Fedora (incl. Bazzite, Kinoite) | `sudo dnf install python3-gobject python3-cairo gtk4 libadwaita pulseaudio-libs` |
+| Ubuntu 24.04+, Debian 13+ | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 libpulse0` |
 | Arch | `sudo pacman -S python-gobject python-cairo gtk4 libadwaita libpulse` |
 
 The on-screen popup also uses GTK 3 (`gtk3`, or `gir1.2-gtk-3.0` on Ubuntu and Debian). Without it you get a plain notification.
@@ -34,7 +34,7 @@ Each slider can control any output (pick it from the dropdown), has its own colo
 
 Options are asked on first launch and then live under the menu's **Preferences**. The same menu exports and imports your settings.
 
-Mixdial creates the two outputs if you don't already have them. They play through the Arctis when it is plugged in, and through your default output when it isn't. Turn on **Start at login** (in Preferences) to have it running all the time.
+Mixdial creates the two outputs if you don't already have them. They play through the Arctis when it is plugged in, and through your default output when it isn't. Turn on **Start at login** (in Preferences) to have it running all the time. With the window closed it drops GTK and waits in a small background process. **Open instantly** (in Preferences) keeps the window loaded instead, for about 120 MB.
 
 If it says it has no permission to read the dial, press **Copy fix command** and run it in a terminal. It adds a udev rule.
 
@@ -47,7 +47,7 @@ If it says it has no permission to read the dial, press **Copy fix command** and
 
 ```bash
 ./mixdial.py --demo                        # no headset needed, never touches audio
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # MIXDIAL_TEST_SERVER=1 adds a test that uses the running audio server
 ./build-appimage.sh                        # needs appimagetool
 ```
 

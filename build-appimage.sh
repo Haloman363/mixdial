@@ -13,6 +13,14 @@ mkdir -p "$here/dist"
 cp "$here/mixdial.py" "$here/data/$id.svg" "$here/data/$id.png" "$dir/"
 cat > "$dir/AppRun" <<'RUN'
 #!/bin/sh
+# a Mixdial that already has a window can show it without starting Python; fails at once if there is none
+if [ $# = 0 ]; then
+    token="${XDG_ACTIVATION_TOKEN:-$DESKTOP_STARTUP_ID}"  # lets the window take focus
+    if [ -n "$token" ]; then set -- 1 activation-token s "$token"; else set -- 0; fi
+    busctl --user --auto-start=no call io.github.haloman363.Mixdial /io/github/haloman363/Mixdial \
+        org.freedesktop.Application Activate 'a{sv}' "$@" >/dev/null 2>&1 && exit
+    set --
+fi
 # /usr/bin/python3 on purpose: a brew or pyenv python has no PyGObject
 exec /usr/bin/python3 "$APPDIR/mixdial.py" "$@"
 RUN

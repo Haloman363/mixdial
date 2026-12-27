@@ -6,18 +6,22 @@ GUI: ./mixdial.py    Start hidden: ./mixdial.py --background    Try without a he
 Protocol (USB interface 5, confirmed on VID:PID 1038:22A1): each report is
 [0x45, game_0_100, chat_0_100, ...padding].
 """
+import ctypes as C
 import json
 import math
 import os
 import re
 import select
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 if "--version" in sys.argv:
     print(f"Mixdial {VERSION}")
     sys.exit(0)
@@ -32,6 +36,7 @@ PRESETS = (0, 25, 50, 75, 100)  # slider ticks
 UDEV_FIX = ("echo 'KERNEL==\"hidraw*\", ATTRS{idVendor}==\"1038\", ATTRS{idProduct}==\"22a1\", TAG+=\"uaccess\"' "
             "| sudo tee /etc/udev/rules.d/70-mixdial.rules && sudo udevadm control --reload && sudo udevadm trigger")
 DEMO = "--demo" in sys.argv  # fake dial values; never touches audio or the device
+BACKGROUND = "--background" in sys.argv and not DEMO  # no window yet
 
 HERE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -62,45 +67,174 @@ def find_hidraw(base="/sys/class/hidraw"):
     return None
 
 
-def pactl(*args):
-    if DEMO:
-        return ""
-    try:
-        return subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=5,
-                              env={**os.environ, "LC_ALL": "C"}).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
+# Layouts from pulse/introspect.h, a stable ABI. Keep them nested: C pads after each inner struct.
+class SampleSpec(C.Structure):
+    _fields_ = [("format", C.c_int), ("rate", C.c_uint32), ("channels", C.c_uint8)]
 
 
-def parse_volume(text):
-    m = re.search(r"(\d+)%", text)
-    return int(m.group(1)) if m else None
+class ChannelMap(C.Structure):
+    _fields_ = [("channels", C.c_uint8), ("map", C.c_int * 32)]
 
 
-def get_volume(sink):
-    return parse_volume(pactl("get-sink-volume", sink))
+class Volume(C.Structure):
+    _fields_ = [("channels", C.c_uint8), ("values", C.c_uint32 * 32)]
+
+
+class SinkInfo(C.Structure):  # the start of pa_sink_info
+    _fields_ = [("name", C.c_char_p), ("index", C.c_uint32), ("description", C.c_char_p), ("spec", SampleSpec),
+                ("map", ChannelMap), ("owner_module", C.c_uint32), ("volume", Volume), ("mute", C.c_int)]
+
+
+class ModuleInfo(C.Structure):  # the start of pa_module_info
+    _fields_ = [("index", C.c_uint32), ("name", C.c_char_p), ("argument", C.c_char_p)]
+
+
+class ServerInfo(C.Structure):  # the start of pa_server_info
+    _fields_ = [(name, C.c_char_p) for name in ("user", "host", "version", "server")] + [
+        ("spec", SampleSpec), ("default_sink", C.c_char_p)]
+
+
+NOTIFY = C.CFUNCTYPE(None, C.c_void_p, C.c_void_p)
+EVENT = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_uint32, C.c_void_p)
+SINKS = C.CFUNCTYPE(None, C.c_void_p, C.POINTER(SinkInfo), C.c_int, C.c_void_p)
+MODULES = C.CFUNCTYPE(None, C.c_void_p, C.POINTER(ModuleInfo), C.c_int, C.c_void_p)
+SERVER = C.CFUNCTYPE(None, C.c_void_p, C.POINTER(ServerInfo), C.c_void_p)
+INDEX = C.CFUNCTYPE(None, C.c_void_p, C.c_uint32, C.c_void_p)
+SUCCESS = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_void_p)
+READY, FAILED = 4, 5  # pa_context_state
+
+
+class Pulse:
+    """One open connection to PipeWire or PulseAudio. Usable from any thread; does nothing while the server is away."""
+
+    def __init__(self):
+        self.lib = self.context = None
+        self.channels = {}  # sink name: channel count
+        self.wake, self.waker = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)  # readable when the outputs changed
+        if DEMO:
+            return
+        try:
+            self.lib = C.CDLL("libpulse.so.0")
+        except OSError:
+            return
+        for name in ("threaded_mainloop_new", "threaded_mainloop_get_api", "context_new", "context_subscribe",
+                     "context_get_sink_info_list", "context_get_sink_info_by_name", "context_get_module_info_list",
+                     "context_get_server_info", "context_load_module", "context_unload_module",
+                     "context_set_sink_volume_by_name", "context_set_sink_mute_by_name"):
+            getattr(self.lib, f"pa_{name}").restype = C.c_void_p
+        self.on_state, self.on_event = NOTIFY(self.state_changed), EVENT(self.event)  # C keeps pointers to these
+        self.loop = C.c_void_p(self.lib.pa_threaded_mainloop_new())
+        self.lib.pa_threaded_mainloop_start(self.loop)
+
+    def __enter__(self):
+        self.lib.pa_threaded_mainloop_lock(self.loop)
+
+    def __exit__(self, *_):
+        self.lib.pa_threaded_mainloop_unlock(self.loop)
+
+    def changed(self):
+        try:
+            os.write(self.waker, b"x")
+        except BlockingIOError:
+            pass  # already full of wake-ups
+
+    def state_changed(self, context, _):
+        if self.lib.pa_context_get_state(C.c_void_p(context)) >= FAILED:
+            self.changed()
+        self.lib.pa_threaded_mainloop_signal(self.loop, 0)
+
+    def event(self, _, kind, index, __):
+        if kind & 0x3f != 0x10:  # a sink's own volume changing is not interesting
+            self.changed()
+
+    def ready(self):
+        """Connect if needed. Call with the lock held."""
+        lib = self.lib
+        state = lib.pa_context_get_state(self.context) if self.context else FAILED
+        if state >= FAILED:
+            if self.context:
+                lib.pa_context_unref(self.context)
+            api = C.c_void_p(lib.pa_threaded_mainloop_get_api(self.loop))
+            self.context = C.c_void_p(lib.pa_context_new(api, b"Mixdial"))
+            lib.pa_context_set_state_callback(self.context, self.on_state, None)
+            lib.pa_context_set_subscribe_callback(self.context, self.on_event, None)
+            lib.pa_context_connect(self.context, None, 0, None)
+            while (state := lib.pa_context_get_state(self.context)) < READY:
+                lib.pa_threaded_mainloop_wait(self.loop)
+            if state == READY:
+                self.send("subscribe", 0x91, None, None)  # sinks, modules, server
+        return state == READY
+
+    def send(self, function, *args):
+        """Queue a request without waiting for the answer. Call with the lock held."""
+        op = getattr(self.lib, f"pa_context_{function}")(self.context, *args)
+        if op:
+            self.lib.pa_operation_unref(C.c_void_p(op))
+        return bool(op)
+
+    def ask(self, kind, function, *args):
+        """Send a request and wait. Returns read(item) for every item the server answers with."""
+        if not self.lib:
+            return []
+        items, done = [], []
+        read = {SINKS: lambda i: (i.name.decode(errors="replace"), (i.description or i.name).decode(errors="replace"),
+                                  (i.volume.values[0] * 100 + 32768) // 65536, bool(i.mute), i.volume.channels),
+                MODULES: lambda i: (i.index, (i.name or b"").decode(), (i.argument or b"").decode(errors="replace")),
+                SERVER: lambda i: (i.default_sink or b"").decode()}.get(kind)
+
+        def answer(_, item, *rest):
+            if read and item:
+                items.append(read(item.contents))
+            if len(rest) < 2 or rest[0]:  # lists end with a non-zero marker
+                done.append(True)
+                self.lib.pa_threaded_mainloop_signal(self.loop, 0)
+
+        callback = kind(answer)
+        with self:
+            if self.ready() and self.send(function, *args, callback, None):
+                while not done and self.lib.pa_context_get_state(self.context) == READY:
+                    self.lib.pa_threaded_mainloop_wait(self.loop)
+        return items
+
+    def sinks(self, name=None):
+        """[(name, description, volume in %, muted, channels)] for one output, or all of them."""
+        found = (self.ask(SINKS, "get_sink_info_by_name", name.encode()) if name
+                 else self.ask(SINKS, "get_sink_info_list"))
+        self.channels.update((s[0], s[4]) for s in found)
+        return found
+
+
+pulse = Pulse()
+
+
+def is_muted(sink):
+    return any(s[3] for s in pulse.sinks(sink))
 
 
 def set_volume(sink, pct):
-    pactl("set-sink-volume", sink, f"{pct}%")
-
-
-def get_mute(sink):
-    return "yes" in pactl("get-sink-mute", sink)
+    if not pulse.lib:
+        return
+    count = pulse.channels.get(sink) or next((s[4] for s in pulse.sinks(sink)), 0)
+    if not count:
+        return  # no such output
+    volume = Volume(count, (C.c_uint32 * 32)(*[65536 * pct // 100] * count))
+    with pulse:
+        if pulse.ready():
+            pulse.send("set_sink_volume_by_name", sink.encode(), C.byref(volume), None, None)
 
 
 def set_mute(sink, on):
-    pactl("set-sink-mute", sink, "1" if on else "0")
+    if pulse.lib:
+        with pulse:
+            if pulse.ready():
+                pulse.send("set_sink_mute_by_name", sink.encode(), int(on), None, None)
 
 
 def list_sinks():
-    """{sink name: human description} for every output."""
+    """{sink name: (human description, volume in %, muted)} for every output."""
     if DEMO:
-        return {"game_output": "Game", "chat_output": "Chat", "music_output": "Music"}
-    try:
-        return {s["name"]: s.get("description") or s["name"] for s in json.loads(pactl("-f", "json", "list", "sinks"))}
-    except (ValueError, KeyError, TypeError):
-        return {}
+        return {f"{label.lower()}_output": (label, None, False) for label in ("Game", "Chat", "Music")}
+    return {s[0]: s[1:4] for s in pulse.sinks()}
 
 
 def pick_output(sinks, default):
@@ -114,7 +248,7 @@ def pick_output(sinks, default):
 
 
 def plan_modules(sinks, modules, output):
-    """pactl argument lists needed so both channels exist and reach the output.
+    """pactl-style commands needed so both channels exist and reach the output.
 
     Sinks somebody else set up (a PipeWire config, say) are left alone.
     """
@@ -139,11 +273,21 @@ def plan_modules(sinks, modules, output):
 
 def ensure_channels():
     """Create or re-route the channels. True if anything changed."""
-    sinks = [line.split("\t")[1] for line in pactl("list", "short", "sinks").splitlines() if "\t" in line]
-    modules = pactl("list", "short", "modules").replace("\t", " ").replace("\n", " \n") + " "
-    plan = plan_modules(sinks, modules, pick_output(sinks, pactl("get-default-sink").strip()))
-    for args in plan:
-        pactl(*args)
+    pulse.channels.clear()  # an output can come back with another channel count
+    sinks = [s[0] for s in pulse.sinks()]
+    default = pulse.ask(SERVER, "get_server_info")
+    if not default:
+        return False  # no audio server right now
+    modules = "".join(f"{index} {name} {argument} \n" for index, name, argument in
+                      pulse.ask(MODULES, "get_module_info_list"))
+    plan = plan_modules(sinks, modules, pick_output(sinks, default[0]))
+    for command, name, *args in plan:
+        if command == "load-module":
+            pulse.ask(INDEX, "load_module", name.encode(), " ".join(args).encode())
+        else:
+            pulse.ask(SUCCESS, "unload_module", int(name))
+    if plan:
+        time.sleep(0.05)  # WirePlumber restores a new output's old volume within 10 ms, over anything set before that
     return bool(plan)
 
 
@@ -159,14 +303,25 @@ def device_name(path, base="/sys/class/hidraw"):
 
 def watch_dial(on_state, on_dial):
     """Blocking loop: keep the channels alive, report connection state and every dial change."""
-    shown = None
+    shown, checked, due = None, 0.0, 0.0
 
     def check(state, name=""):
-        nonlocal shown
-        changed = ensure_channels()
+        """Look after the outputs if they changed. Returns how many seconds the next look can wait."""
+        nonlocal shown, checked, due
+        now = time.monotonic()
+        try:
+            os.read(pulse.wake, 65536)
+            due = min(due, max(now + 0.2, checked + 1))  # let a burst settle, and look at most once a second
+        except BlockingIOError:
+            pass  # nothing changed
+        changed = False
+        if now >= due:
+            checked, due = now, now + 60  # the minute is a safety net, changes wake us
+            changed = ensure_channels()
         if changed or (state, name) != shown:
             shown = (state, name)
             on_state(state, name)
+        return max(due - time.monotonic(), 0)
 
     while True:
         path = find_hidraw()
@@ -185,12 +340,9 @@ def watch_dial(on_state, on_dial):
             continue
         try:
             name = device_name(path)
-            last, checked = None, 0.0
+            last = None
             while True:
-                if time.monotonic() - checked > 5:  # the headset's audio can show up after its dial
-                    check("connected", name)
-                    checked = time.monotonic()
-                if not select.select([fd], [], [], 1.0)[0]:
+                if fd not in select.select([fd, pulse.wake], [], [], check("connected", name))[0]:
                     continue
                 data = os.read(fd, 64)
                 if not data:
@@ -231,11 +383,11 @@ def write_launcher(path, command):
 
 def clean_settings(raw):
     """Defaults overlaid with whatever in raw is valid. raw may come from an imported file."""
-    base = {"popup": True, "background": True, "setup_done": False,
+    base = {"popup": True, "background": True, "instant": False, "setup_done": False,
             "colors": dict(COLORS), "targets": {key: key for key in CHANNELS}}
     if not isinstance(raw, dict):
         return base
-    for key in ("popup", "background", "setup_done"):
+    for key in ("popup", "background", "instant", "setup_done"):
         if isinstance(raw.get(key), bool):
             base[key] = raw[key]
     # colors end up in CSS and targets in pactl arguments, so both are checked
@@ -269,15 +421,64 @@ def set_autostart(on):
         AUTOSTART.unlink(missing_ok=True)
 
 
+def claim(take_over=False):
+    """Hold this user's Mixdial name until exit. None if another Mixdial has it, unless take_over stops that one."""
+    name = f"\0{APP_ID}.{os.getuid()}"  # abstract: no file, and the kernel frees it when we die
+    for _ in range(200):
+        lock = socket.socket(socket.AF_UNIX)
+        try:
+            lock.bind(name)
+            lock.listen()
+            return lock
+        except OSError:
+            lock.close()
+        if not take_over:
+            return None
+        try:
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.connect(name)
+                pid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass  # it is starting or already gone
+        time.sleep(0.01)
+    return None
+
+
+def run_background():
+    """The dial without a window. Loads no GTK, so it stays small."""
+    lock = claim()
+    if not lock:
+        return 0  # already running
+    settings, popup = load_settings(), Popup()
+
+    def on_dial(game, chat):
+        values = dict(zip(CHANNELS, (game, chat)))
+        set_levels(settings, values)
+        if settings["popup"]:
+            muted = {key: is_muted(settings["targets"][key]) for key in CHANNELS}
+            popup.show(values, muted, settings["colors"])
+
+    watch_dial(lambda *_: None, on_dial)
+
+
+def set_levels(settings, values):
+    for key, pct in values.items():
+        set_volume(settings["targets"][key], pct)
+
+
 def rgb(color):
     return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
 
 
 # ---- window ------------------------------------------------------------------
 
+LEAN = BACKGROUND and not load_settings()["instant"]  # run without GTK
+# software drawing: this small window is on screen sooner than a GPU renderer starts, in a third less memory
+os.environ.setdefault("GSK_RENDERER", "cairo")
 try:
-    if "--popup" in sys.argv:
-        raise ImportError("the popup process uses GTK 3")
+    if LEAN or "--popup" in sys.argv:
+        raise ImportError("not needed")
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -353,6 +554,7 @@ def draw_dial(cr, cx, cy, r, line, values, muted, colors, track):
 
 POPUP_SIZE = (380, 124)
 POPUP_MS = 1800
+POPUP_LINGER = 60  # seconds the hidden popup process stays ready for the next turn
 
 
 def draw_popup(cr, state):
@@ -395,26 +597,48 @@ def draw_popup(cr, state):
                 cr.stroke()
 
 
-def run_popup():
-    """Separate process: shows each JSON state read from stdin, exits when the app does.
+class Popup:
+    """The on-screen popup: a helper process that starts on the first turn and leaves when the dial rests."""
+    process = None
+
+    def show(self, values, muted, colors):
+        line = json.dumps({"values": values, "muted": muted, "colors": colors}).encode() + b"\n"
+        for _ in range(2):  # it may be leaving right now
+            if self.process and self.process.poll():
+                return  # it cannot run here
+            if not self.process or self.process.returncode == 0:
+                self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--popup"],
+                                                stdin=subprocess.PIPE, env={**os.environ, "GDK_BACKEND": "x11"})
+            try:
+                os.write(self.process.stdin.fileno(), line)
+                return
+            except OSError:
+                self.stop()
+
+    def stop(self):
+        if self.process:
+            self.process.kill()
+            self.process.wait()
+            self.process = None
+
+
+def gtk_popup():
+    """(show, hide) for a window over everything else.
 
     GTK 3 through X11/XWayland, because GTK 4 and plain Wayland windows cannot place themselves over a game.
     """
-    try:
-        import cairo
-        import gi
-        gi.require_version("Gdk", "3.0")
-        gi.require_version("Gtk", "3.0")
-        gi.require_foreign("cairo")
-        from gi.repository import Gdk, GLib, Gtk
-    except (ImportError, ValueError):
-        return 1
+    import cairo
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_foreign("cairo")
+    from gi.repository import Gdk, Gtk
     if not Gtk.init_check([])[0]:
-        return 1
+        raise ValueError("no X display")
     win = Gtk.Window(type=Gtk.WindowType.POPUP, app_paintable=True, title="Mixdial")
     win.set_default_size(*POPUP_SIZE)
     win.set_visual(win.get_screen().get_rgba_visual() or win.get_screen().get_system_visual())
-    state, timer = {}, 0
+    state = {}
 
     def draw(_, cr):
         cr.set_operator(cairo.OPERATOR_CLEAR)
@@ -424,36 +648,84 @@ def run_popup():
             draw_popup(cr, state)
         return True
 
-    def hide():
-        nonlocal timer
-        timer = 0
-        win.hide()
-        return False
-
-    def on_input(*_):
-        nonlocal timer
-        line = sys.stdin.readline()
-        if not line:
-            Gtk.main_quit()
-            return False
-        state.update(json.loads(line))
+    def show(new):
+        state.update(new)
         display = Gdk.Display.get_default()
         area = (display.get_primary_monitor() or display.get_monitor(0)).get_geometry()
         win.move(area.x + (area.width - POPUP_SIZE[0]) // 2, area.y + area.height - POPUP_SIZE[1] - area.height // 10)
         win.show()
         win.queue_draw()
-        if timer:
-            GLib.source_remove(timer)
-        timer = GLib.timeout_add(POPUP_MS, hide)
-        return True
 
     win.connect("draw", draw)
     win.realize()
     win.input_shape_combine_region(cairo.Region())  # clicks go to whatever is underneath
-    # one write per line and unbuffered input, so a readable stdin always holds a full line
-    sys.stdin = os.fdopen(0, "rb", buffering=0)
+    return show, win.hide
+
+
+def plain_popup():
+    """(show, hide) as a desktop notification, where there is no GTK 3 or no X display."""
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    shown = 0
+
+    def call(method, args):
+        return bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                             "org.freedesktop.Notifications", method, args, None, 0, 1000)
+
+    def show(state):
+        nonlocal shown
+        game, chat = (state["values"][key] for key in CHANNELS)
+        shown = call("Notify", GLib.Variant("(susssasa{sv}i)", (
+            "Mixdial", shown, "audio-headphones", f"ChatMix · {mix_label(game, chat)}",
+            f"Game  {bar(game)} {game:3d}%\nChat  {bar(chat)} {chat:3d}%", [],
+            {"urgency": GLib.Variant("y", 2)}, POPUP_MS)))[0]  # urgent shows over fullscreen games
+
+    def hide():
+        nonlocal shown
+        call("CloseNotification", GLib.Variant("(u)", (shown,)))
+        shown = 0
+
+    return show, hide
+
+
+def run_popup():
+    """Separate process: shows each JSON state read from stdin, exits when the app does or after a quiet minute."""
+    try:
+        from gi.repository import GLib
+    except ImportError:
+        return 1
+    try:
+        show, hide = gtk_popup()
+    except (ImportError, ValueError):
+        try:
+            show, hide = plain_popup()
+        except GLib.Error:
+            return 1
+    loop = GLib.MainLoop()
+    pending, timer = b"", 0
+
+    def rest():
+        nonlocal timer
+        hide()
+        timer = GLib.timeout_add_seconds(POPUP_LINGER, loop.quit)
+        return False
+
+    def on_input(*_):
+        nonlocal pending, timer
+        data = os.read(0, 65536)
+        if not data:
+            loop.quit()
+            return False
+        *lines, pending = (pending + data).split(b"\n")
+        if lines:
+            show(json.loads(lines[-1]))  # only the newest state matters
+            if timer:
+                GLib.source_remove(timer)
+            timer = GLib.timeout_add(POPUP_MS, rest)
+        return True
+
     GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, on_input)
-    Gtk.main()
+    loop.run()
     return 0
 
 
@@ -533,9 +805,8 @@ if Gtk:
             return Adw.PreferencesRow(child=box, activatable=False)
 
         def on_balance(self, scale):
-            for key, pct in zip(CHANNELS, split_balance(int(scale.get_value()))):
-                self.values[key] = pct
-                set_volume(self.target(key), pct)
+            self.values.update(zip(CHANNELS, split_balance(int(scale.get_value()))))
+            set_levels(self.settings, self.values)
             self.sync()
 
         def channel_row(self, key, label):
@@ -583,6 +854,8 @@ if Gtk:
                      self.settings["popup"], lambda on: self.save("popup", on)),
                     ("Keep running when closed", "The dial keeps working with the window shut",
                      self.settings["background"], lambda on: self.save("background", on)),
+                    ("Open instantly", "Keeps the closed window in memory, about 120 MB",
+                     self.settings["instant"], lambda on: self.save("instant", on)),
                     ("Start at login", "Starts hidden, in the background", AUTOSTART.exists(), set_autostart)):
                 row = Adw.SwitchRow(title=title, subtitle=subtitle, active=active)
                 row.connect("notify::active", lambda r, _, apply=apply: apply(r.get_active()))
@@ -595,7 +868,7 @@ if Gtk:
             page.add(group)
             dialog = Adw.PreferencesDialog(title="Welcome to Mixdial" if first_run else "Preferences",
                                            search_enabled=False, content_width=440,
-                                           content_height=460 if first_run else 320)
+                                           content_height=530 if first_run else 390)
             if first_run:
                 group.set_description("Pick how Mixdial should behave. You can change these later in the menu.")
                 done = Gtk.Button(label="Done", halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])
@@ -621,8 +894,7 @@ if Gtk:
                 button.handler_unblock(handler)
             self.refresh()
 
-        def fill_pickers(self):
-            sinks = list_sinks()
+        def fill_pickers(self, sinks):
             for key in CHANNELS:  # keep a saved output selectable while it is unplugged
                 sinks.setdefault(self.target(key), f"{self.target(key)} (not connected)")
             self.sinks = list(sinks)
@@ -697,10 +969,12 @@ if Gtk:
             Gtk.FileDialog().open(self, None, done)
 
         def on_close(self, _):
-            if self.settings["background"]:
+            if self.settings["background"] and self.settings["instant"]:
                 self.set_visible(False)
                 return True
-            self.get_application().quit()
+            app = self.get_application()
+            app.stay = self.settings["background"] and not DEMO
+            app.quit()
             return False
 
         def copy_fix(self, _):
@@ -715,13 +989,14 @@ if Gtk:
             self.refresh()
 
         def refresh(self):
-            self.fill_pickers()
+            sinks = list_sinks()
+            self.fill_pickers({name: sink[0] for name, sink in sinks.items()})
             for key in CHANNELS:
-                pct = get_volume(self.target(key))
+                _, pct, muted = sinks.get(self.target(key), ("", None, False))
                 if pct is not None:
                     self.values[key] = min(pct, 100)
                 if not DEMO:
-                    self.muted[key] = get_mute(self.target(key))
+                    self.muted[key] = muted
             self.sync()
 
         def sync(self):
@@ -763,11 +1038,12 @@ if Gtk:
                              flags=Gio.ApplicationFlags.NON_UNIQUE if DEMO else Gio.ApplicationFlags.DEFAULT_FLAGS)
             self.settings = load_settings()
             self.win = None
-            self.popup_timer = 0
-            self.popup_process = None
+            self.popup = Popup()
+            self.stay = False  # carry on without a window after this one closes
 
         def do_startup(self):
             Adw.Application.do_startup(self)
+            self.lock = None if DEMO else claim(take_over=True)  # the background process hands over to the window
             GLib.set_application_name("Mixdial")  # the name on notifications
             Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
             icons = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
@@ -775,45 +1051,34 @@ if Gtk:
                 icons.add_search_path(str(folder))
             Gtk.Window.set_default_icon_name(APP_ID)
             for name, run in (("quit", self.quit), ("install", self.install), ("about", self.about),
-                              ("preferences", lambda: self.show_window().preferences()),
-                              ("export", lambda: self.show_window().export_settings()),
-                              ("import", lambda: self.show_window().import_settings()),
+                              ("preferences", lambda: self.win.preferences()),
+                              ("export", lambda: self.win.export_settings()),
+                              ("import", lambda: self.win.import_settings()),
                               ("website", lambda: Gtk.UriLauncher(uri=SITE).launch(self.win, None, None))):
                 action = Gio.SimpleAction.new(name, None)
                 action.connect("activate", lambda *_, run=run: run())
                 self.add_action(action)
             self.set_accels_for_action("app.quit", ["<Control>q"])
 
-        def show_window(self):
-            self.win.present()
-            return self.win
-
-        def first_run(self):
-            if not self.settings["setup_done"]:
-                self.win.preferences(first_run=True)
-
         def do_activate(self):
             if self.win:
-                if not self.win.get_visible():
-                    self.win.present()
-                    self.first_run()
                 self.win.present()
                 return
             self.win = Window(self)
-            if "--background" not in sys.argv:
+            if BACKGROUND:
+                self.win.realize()  # ready to show
+            else:
                 self.win.present()
-                self.first_run()
+                if not self.settings["setup_done"]:
+                    self.win.preferences(first_run=True)
             if AUTOSTART.exists() and not DEMO:  # the AppImage may have moved since the last launch
                 write_launcher(AUTOSTART, f"{launch_command()} --background")
             if DEMO:
                 self.win.set_state("connected", "Arctis Nova 7")
-                self.on_dial(100, 62)
+                self.show_dial(100, 62)
             else:
-                if self.settings["popup"]:
-                    self.start_popup()
                 threading.Thread(target=watch_dial, daemon=True, args=(
-                    lambda *a: GLib.idle_add(self.on_state, *a),
-                    lambda g, c: GLib.idle_add(self.on_dial, g, c))).start()
+                    lambda *a: GLib.idle_add(self.on_state, *a), self.on_dial)).start()
             if SHOT:
                 GLib.timeout_add_seconds(2, self.shoot)
 
@@ -821,44 +1086,15 @@ if Gtk:
             self.win.set_state(state, name)
 
         def on_dial(self, game, chat):
-            set_volume(self.win.target("game_output"), game)
-            set_volume(self.win.target("chat_output"), chat)
+            """Runs in the dial's thread, so a busy window never delays the sound."""
+            set_levels(self.settings, {"game_output": game, "chat_output": chat})
+            GLib.idle_add(self.show_dial, game, chat)
+
+        def show_dial(self, game, chat):
             self.win.values.update(game_output=game, chat_output=chat)
             self.win.sync()
             if self.settings["popup"] and not DEMO:
-                self.popup(game, chat)
-
-        def start_popup(self):
-            self.popup_process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--popup"],
-                                                  stdin=subprocess.PIPE, env={**os.environ, "GDK_BACKEND": "x11"})
-
-        def popup(self, game, chat):
-            if not self.popup_process:
-                self.start_popup()
-            state = {"values": self.win.values, "muted": self.win.muted, "colors": self.settings["colors"]}
-            try:
-                if self.popup_process.poll() is None:
-                    os.write(self.popup_process.stdin.fileno(), json.dumps(state).encode() + b"\n")
-                    return
-            except OSError:
-                pass
-            self.send_plain_popup(game, chat)
-
-        def send_plain_popup(self, game, chat):
-            """Fallback where the popup cannot run (no GTK 3 or no X display)."""
-            note = Gio.Notification.new(f"ChatMix · {mix_label(game, chat)}")
-            note.set_body(f"Game  {bar(game)} {game:3d}%\nChat  {bar(chat)} {chat:3d}%")
-            note.set_priority(Gio.NotificationPriority.URGENT)  # shows over fullscreen games
-            note.set_icon(Gio.ThemedIcon.new("audio-headphones"))
-            self.send_notification("mix", note)
-            if self.popup_timer:
-                GLib.source_remove(self.popup_timer)
-            self.popup_timer = GLib.timeout_add(1800, self.close_popup)
-
-        def close_popup(self):
-            self.withdraw_notification("mix")
-            self.popup_timer = 0
-            return False
+                self.popup.show(self.win.values, self.win.muted, self.settings["colors"])
 
         def install(self):
             write_launcher(MENU, launch_command())
@@ -881,6 +1117,18 @@ SHOT = sys.argv[sys.argv.index("--shot") + 1] if "--shot" in sys.argv else None 
 if __name__ == "__main__":
     if "--popup" in sys.argv:
         sys.exit(run_popup())
+    if LEAN:
+        sys.exit(run_background())
     if not Gtk:
         sys.exit(MISSING)
-    sys.exit(App().run(sys.argv[:1]))
+    if BACKGROUND:
+        lock = claim()
+        if not lock:
+            sys.exit(0)  # already running
+        lock.close()  # App claims it again
+    app = App()
+    code = app.run(sys.argv[:1])
+    if app.stay:  # become the small background process
+        app.popup.stop()
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), "--background"])
+    sys.exit(code)

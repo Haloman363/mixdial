@@ -1,6 +1,9 @@
 import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,9 +19,40 @@ class Tests(unittest.TestCase):
         self.assertIsNone(m.parse_report(bytes([0x45, 200, 40])))
         self.assertIsNone(m.parse_report(b"\x45"))
 
-    def test_volume(self):
-        self.assertEqual(m.parse_volume("Volume: front-left: 45875 /  70% / -9.29 dB"), 70)
-        self.assertIsNone(m.parse_volume(""))
+    @unittest.skipUnless(os.environ.get("MIXDIAL_TEST_SERVER"), "changes the outputs of the running audio server")
+    def test_audio_server(self):
+        def settles(ok):  # PipeWire answers before the change is visible
+            end = time.monotonic() + 2
+            while not ok() and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertTrue(ok())
+
+        self.assertTrue(m.ensure_channels())
+        self.assertFalse(m.ensure_channels())
+        self.assertEqual(m.list_sinks()["game_output"][0], "Game")
+        for pct in (0, 29, 70, 100):
+            m.set_volume("game_output", pct)
+            settles(lambda pct=pct: m.list_sinks()["game_output"][1] == pct)
+        for on in (True, False):
+            m.set_mute("game_output", on)
+            settles(lambda on=on: m.is_muted("game_output") == on)
+        m.set_volume("no_such_output", 50)  # ignored
+        self.assertFalse(m.is_muted("no_such_output"))
+
+    def test_only_one_runs(self):
+        with mock.patch.object(m, "APP_ID", f"mixdial-test-{os.getpid()}"):
+            first = m.claim()
+            self.assertIsNone(m.claim())
+            first.close()
+            code = "import sys, time; sys.path.insert(0, sys.argv[1]); import mixdial as m; m.APP_ID = sys.argv[2]\n" \
+                   "lock = m.claim(); print(flush=True); time.sleep(30)"
+            other = subprocess.Popen([sys.executable, "-c", code, os.path.dirname(m.__file__), m.APP_ID],
+                                     stdout=subprocess.PIPE)
+            self.addCleanup(other.stdout.close)
+            other.stdout.readline()
+            self.assertIsNone(m.claim())
+            m.claim(take_over=True).close()
+            self.assertEqual(other.wait(5), -signal.SIGTERM)
 
     def test_find_hidraw(self):
         with tempfile.TemporaryDirectory() as d:
