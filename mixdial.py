@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 if "--version" in sys.argv:
     print(f"Mixdial {VERSION}")
     sys.exit(0)
@@ -276,6 +276,8 @@ def rgb(color):
 # ---- window ------------------------------------------------------------------
 
 try:
+    if "--popup" in sys.argv:
+        raise ImportError("the popup process uses GTK 3")
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -315,6 +317,144 @@ def split_balance(balance):
 def bar(pct, width=20):
     filled = round(width * pct / 100)
     return "█" * filled + "░" * (width - filled)
+
+
+def draw_dial(cr, cx, cy, r, line, values, muted, colors, track):
+    """The dial from the logo. Pure cairo, so the window and the popup share it."""
+    cr.set_line_width(line)
+    cr.set_line_cap(1)  # round
+    # game fills the left half upward, chat mirrors it on the right
+    for key, start, sign in (("game_output", 100, 1), ("chat_output", 80, -1)):
+        pct = values[key]
+        arc = cr.arc if sign > 0 else cr.arc_negative
+        cr.set_source_rgba(*track, 0.10)
+        cr.new_sub_path()
+        arc(cx, cy, r, math.radians(start), math.radians(start + sign * 160))
+        cr.stroke()
+        if pct:
+            cr.set_source_rgba(*rgb(colors[key]), 0.25 if muted[key] else 1)
+            cr.new_sub_path()
+            arc(cx, cy, r, math.radians(start), math.radians(start + sign * 160 * pct / 100))
+            cr.stroke()
+    # the knob; its pointer leans toward the louder side
+    knob = r * 0.49
+    cr.set_source_rgb(*rgb("#f4f5fb"))
+    cr.arc(cx, cy, knob, 0, math.tau)
+    cr.fill()
+    angle = math.radians(-90 + (values["chat_output"] - values["game_output"]) * 1.35)
+    cr.set_source_rgb(*rgb("#171a27"))
+    cr.set_line_width(knob * 0.32)
+    cr.move_to(cx, cy)
+    cr.line_to(cx + knob * 0.79 * math.cos(angle), cy + knob * 0.79 * math.sin(angle))
+    cr.stroke()
+
+
+# ---- popup -------------------------------------------------------------------
+
+POPUP_SIZE = (380, 124)
+POPUP_MS = 1800
+
+
+def draw_popup(cr, state):
+    """A dark card with the dial, the balance and both levels."""
+    w, h = POPUP_SIZE
+    values, muted, colors = state["values"], state["muted"], state["colors"]
+    white = rgb("#f2f3fa")
+    radius = 26
+    for i, (x, y) in enumerate(((w - radius, radius), (w - radius, h - radius), (radius, h - radius), (radius, radius))):
+        cr.arc(x, y, radius - 1, math.radians(90 * i - 90), math.radians(90 * i))
+    cr.close_path()
+    cr.set_source_rgba(*rgb("#141621"), 0.96)
+    cr.fill_preserve()
+    cr.set_source_rgb(*rgb("#252838"))
+    cr.set_line_width(1.5)
+    cr.stroke()
+    draw_dial(cr, 64, h / 2, 38, 8, values, muted, colors, white)
+
+    def text(x, y, label, size, color, right=False):
+        cr.select_font_face("sans-serif", 0, 1)  # upright, bold
+        cr.set_font_size(size)
+        cr.set_source_rgb(*color)
+        cr.move_to(x - cr.text_extents(label)[4] if right else x, y)
+        cr.show_text(label)
+
+    left, right = 126, w - 24
+    text(left, 42, mix_label(values["game_output"], values["chat_output"]), 23, white)
+    cr.set_line_width(6)
+    cr.set_line_cap(1)
+    for y, (key, label) in zip((68, 94), CHANNELS.items()):
+        color = rgb(colors[key])
+        text(left, y + 5, label, 13, color)
+        text(right, y + 5, "muted" if muted[key] else f"{values[key]}%", 13, color, right=True)
+        start, end = left + 50, right - 56
+        for pct, alpha in ((100, 0.10), (values[key], 0.25 if muted[key] else 1)):
+            if pct:
+                cr.set_source_rgba(*(white if alpha == 0.10 else color), alpha)
+                cr.move_to(start, y)
+                cr.line_to(start + (end - start) * pct / 100, y)
+                cr.stroke()
+
+
+def run_popup():
+    """Separate process: shows each JSON state read from stdin, exits when the app does.
+
+    GTK 3 through X11/XWayland, because GTK 4 and plain Wayland windows cannot place themselves over a game.
+    """
+    try:
+        import cairo
+        import gi
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("Gtk", "3.0")
+        gi.require_foreign("cairo")
+        from gi.repository import Gdk, GLib, Gtk
+    except (ImportError, ValueError):
+        return 1
+    if not Gtk.init_check([])[0]:
+        return 1
+    win = Gtk.Window(type=Gtk.WindowType.POPUP, app_paintable=True, title="Mixdial")
+    win.set_default_size(*POPUP_SIZE)
+    win.set_visual(win.get_screen().get_rgba_visual() or win.get_screen().get_system_visual())
+    state, timer = {}, 0
+
+    def draw(_, cr):
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if state:
+            draw_popup(cr, state)
+        return True
+
+    def hide():
+        nonlocal timer
+        timer = 0
+        win.hide()
+        return False
+
+    def on_input(*_):
+        nonlocal timer
+        line = sys.stdin.readline()
+        if not line:
+            Gtk.main_quit()
+            return False
+        state.update(json.loads(line))
+        display = Gdk.Display.get_default()
+        area = (display.get_primary_monitor() or display.get_monitor(0)).get_geometry()
+        win.move(area.x + (area.width - POPUP_SIZE[0]) // 2, area.y + area.height - POPUP_SIZE[1] - area.height // 10)
+        win.show()
+        win.queue_draw()
+        if timer:
+            GLib.source_remove(timer)
+        timer = GLib.timeout_add(POPUP_MS, hide)
+        return True
+
+    win.connect("draw", draw)
+    win.realize()
+    win.input_shape_combine_region(cairo.Region())  # clicks go to whatever is underneath
+    # one write per line and unbuffered input, so a readable stdin always holds a full line
+    sys.stdin = os.fdopen(0, "rb", buffering=0)
+    GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, on_input)
+    Gtk.main()
+    return 0
 
 
 if Gtk:
@@ -612,36 +752,9 @@ if Gtk:
             self.sync()
 
         def draw(self, area, cr, w, h):
-            game, chat = self.values["game_output"], self.values["chat_output"]
             fg = area.get_color()
-            cx, cy, r = w / 2, h / 2, min(w, h) / 2 - 18
-            rad = 3.14159265 / 180
-            cr.set_line_width(18)
-            cr.set_line_cap(1)  # round
-            # game fills the left half upward, chat mirrors it on the right
-            for key, start, sign in (("game_output", 100, 1), ("chat_output", 80, -1)):
-                pct = self.values[key]
-                arc = cr.arc if sign > 0 else cr.arc_negative
-                cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.10)
-                cr.new_sub_path()
-                arc(cx, cy, r, start * rad, (start + sign * 160) * rad)
-                cr.stroke()
-                if pct:
-                    cr.set_source_rgba(*rgb(self.settings["colors"][key]), 0.25 if self.muted[key] else 1)
-                    cr.new_sub_path()
-                    arc(cx, cy, r, start * rad, (start + sign * 160 * pct / 100) * rad)
-                    cr.stroke()
-            # the knob from the logo; its pointer leans toward the louder side
-            knob = r * 0.49
-            cr.set_source_rgb(*rgb("#f4f5fb"))
-            cr.arc(cx, cy, knob, 0, 360 * rad)
-            cr.fill()
-            angle = (-90 + (chat - game) * 1.35) * rad
-            cr.set_source_rgb(*rgb("#171a27"))
-            cr.set_line_width(knob * 0.32)
-            cr.move_to(cx, cy)
-            cr.line_to(cx + knob * 0.79 * math.cos(angle), cy + knob * 0.79 * math.sin(angle))
-            cr.stroke()
+            draw_dial(cr, w / 2, h / 2, min(w, h) / 2 - 18, 18, self.values, self.muted, self.settings["colors"],
+                      (fg.red, fg.green, fg.blue))
 
 
     class App(Adw.Application):
@@ -651,9 +764,11 @@ if Gtk:
             self.settings = load_settings()
             self.win = None
             self.popup_timer = 0
+            self.popup_process = None
 
         def do_startup(self):
             Adw.Application.do_startup(self)
+            GLib.set_application_name("Mixdial")  # the name on notifications
             Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
             icons = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
             for folder in (HERE, HERE / "data"):  # AppImage root, or a git checkout
@@ -694,6 +809,8 @@ if Gtk:
                 self.win.set_state("connected", "Arctis Nova 7")
                 self.on_dial(100, 62)
             else:
+                if self.settings["popup"]:
+                    self.start_popup()
                 threading.Thread(target=watch_dial, daemon=True, args=(
                     lambda *a: GLib.idle_add(self.on_state, *a),
                     lambda g, c: GLib.idle_add(self.on_dial, g, c))).start()
@@ -711,7 +828,24 @@ if Gtk:
             if self.settings["popup"] and not DEMO:
                 self.popup(game, chat)
 
+        def start_popup(self):
+            self.popup_process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--popup"],
+                                                  stdin=subprocess.PIPE, env={**os.environ, "GDK_BACKEND": "x11"})
+
         def popup(self, game, chat):
+            if not self.popup_process:
+                self.start_popup()
+            state = {"values": self.win.values, "muted": self.win.muted, "colors": self.settings["colors"]}
+            try:
+                if self.popup_process.poll() is None:
+                    os.write(self.popup_process.stdin.fileno(), json.dumps(state).encode() + b"\n")
+                    return
+            except OSError:
+                pass
+            self.send_plain_popup(game, chat)
+
+        def send_plain_popup(self, game, chat):
+            """Fallback where the popup cannot run (no GTK 3 or no X display)."""
             note = Gio.Notification.new(f"ChatMix · {mix_label(game, chat)}")
             note.set_body(f"Game  {bar(game)} {game:3d}%\nChat  {bar(chat)} {chat:3d}%")
             note.set_priority(Gio.NotificationPriority.URGENT)  # shows over fullscreen games
@@ -745,6 +879,8 @@ if Gtk:
 SHOT = sys.argv[sys.argv.index("--shot") + 1] if "--shot" in sys.argv else None  # --shot out.png
 
 if __name__ == "__main__":
+    if "--popup" in sys.argv:
+        sys.exit(run_popup())
     if not Gtk:
         sys.exit(MISSING)
     sys.exit(App().run(sys.argv[:1]))

@@ -99,6 +99,20 @@ class Tests(unittest.TestCase):
         self.assertEqual(m.pick_output(sinks[:2], "game_output"), "alsa_output.speakers")
         self.assertIsNone(m.pick_output(["game_output"], "game_output"))
 
+    def test_popup_draws_every_state(self):
+        try:
+            import cairo
+        except ImportError:
+            self.skipTest("pycairo missing")
+        frames = set()
+        for game, chat, muted in ((100, 87, False), (0, 100, False), (100, 87, True)):
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, *m.POPUP_SIZE)
+            m.draw_popup(cairo.Context(surface), {"values": {"game_output": game, "chat_output": chat},
+                                                  "muted": {"game_output": muted, "chat_output": False},
+                                                  "colors": m.COLORS})
+            frames.add(bytes(surface.get_data()))
+        self.assertEqual(len(frames), 3)
+
     def test_balance(self):
         self.assertEqual(m.split_balance(0), (100, 100))
         self.assertEqual(m.split_balance(-60), (100, 40))

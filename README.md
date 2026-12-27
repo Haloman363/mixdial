@@ -22,6 +22,8 @@ It uses your system's Python, GTK 4, libadwaita 1.5+, PyGObject and pycairo, plu
 | Ubuntu 24.04+, Debian 13+ | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pulseaudio-utils` |
 | Arch | `sudo pacman -S python-gobject python-cairo gtk4 libadwaita libpulse` |
 
+The on-screen popup also uses GTK 3 (`gtk3`, or `gir1.2-gtk-3.0` on Ubuntu and Debian). Without it you get a plain notification.
+
 ## Use
 
 1. In your game, or the system sound settings, send game audio to **Game**.
