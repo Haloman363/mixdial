@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mixdial as m  # noqa: E402
@@ -27,6 +28,34 @@ class Tests(unittest.TestCase):
                 Path(d, "class", name).mkdir(parents=True)
                 os.symlink(dev, Path(d, "class", name, "device"))
             self.assertEqual(m.find_hidraw(f"{d}/class"), "/dev/hidraw1")
+
+    def test_watch_dial_reads_the_headset(self):
+        class Done(Exception):
+            pass
+
+        states = []
+
+        def on_dial(*mix):
+            self.assertEqual(mix, (100, 40))
+            raise Done  # the loop never returns by itself
+
+        with tempfile.TemporaryDirectory() as d:
+            fifo = os.path.join(d, "hidraw0")
+            os.mkfifo(fifo)
+            writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, writer)
+            os.write(writer, bytes([0x45, 100, 40]))
+            with mock.patch.object(m, "find_hidraw", return_value=fifo), \
+                    mock.patch.object(m, "ensure_channels", return_value=False), self.assertRaises(Done):
+                m.watch_dial(lambda *a: states.append(a), on_dial)
+        self.assertEqual(states, [("connected", "")])
+
+    def test_device_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "hidraw1", "device").mkdir(parents=True)
+            Path(d, "hidraw1", "device", "uevent").write_text("HID_ID=1\nHID_NAME=SteelSeries Arctis Nova 7\n")
+            self.assertEqual(m.device_name("/dev/hidraw1", d), "Arctis Nova 7")
+            self.assertEqual(m.device_name("/dev/hidraw9", d), "")
 
     def test_creates_missing_channels(self):
         plan = m.plan_modules([], " ", "alsa_output.Arctis_Nova_7")

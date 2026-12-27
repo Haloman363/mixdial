@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 if "--version" in sys.argv:
     print(f"Mixdial {VERSION}")
     sys.exit(0)
@@ -145,6 +145,16 @@ def ensure_channels():
     for args in plan:
         pactl(*args)
     return bool(plan)
+
+
+def device_name(path, base="/sys/class/hidraw"):
+    """'Arctis Nova 7' for /dev/hidrawN, or '' if the kernel does not say."""
+    try:
+        text = Path(base, os.path.basename(path), "device/uevent").read_text()
+    except OSError:
+        return ""
+    m = re.search(r"^HID_NAME=(?:SteelSeries )?(.+)$", text, re.M)
+    return m.group(1).strip() if m else ""
 
 
 def watch_dial(on_state, on_dial):
