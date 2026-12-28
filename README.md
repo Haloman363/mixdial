@@ -34,7 +34,7 @@ Each slider can control any output (pick it from the dropdown), has its own colo
 
 Options are asked on first launch and then live under the menu's **Preferences**. The same menu exports and imports your settings.
 
-Mixdial creates the two outputs if you don't already have them. They play through the Arctis when it is plugged in, and through your default output when it isn't. Turn on **Start at login** (in Preferences) to have it running all the time. With the window closed it drops GTK and waits in a small background process. **Open instantly** (in Preferences) keeps the window loaded instead, for about 120 MB.
+Mixdial creates the two outputs if you don't already have them. They play through the Arctis when it is plugged in, and through your default output when it isn't. Turn on **Start at login** (in Preferences) to have it running all the time. With the window closed it drops GTK and waits in a small background process. **Open instantly** (in Preferences) keeps the window loaded instead, for about 120 MB; quit Mixdial from its menu before updating the AppImage then.
 
 If it says it has no permission to read the dial, press **Copy fix command** and run it in a terminal. It adds a udev rule.
 

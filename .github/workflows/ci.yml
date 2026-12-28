@@ -13,8 +13,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pulseaudio
       - run: pulseaudio --start --exit-idle-time=-1 && MIXDIAL_TEST_SERVER=1 /usr/bin/python3 -m unittest discover -s tests -v
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  release:  # builds and checks every time, publishes only tags
     needs: test
     runs-on: ubuntu-24.04
     permissions:
@@ -26,6 +25,15 @@ jobs:
           curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$PWD/appimagetool" ./build-appimage.sh
-      - run: gh release create "$GITHUB_REF_NAME" dist/Mixdial-x86_64.AppImage dist/Mixdial-x86_64.AppImage.zsync --title "Mixdial $GITHUB_REF_NAME" --generate-notes
+      - name: The AppImage can be replaced while it runs in the background
+        run: |
+          cp dist/Mixdial-x86_64.AppImage /tmp/m.AppImage
+          /tmp/m.AppImage --background &
+          sleep 5
+          pgrep -af 'share/mixdial/mixdial.py --background'
+          cat dist/Mixdial-x86_64.AppImage > /tmp/m.AppImage
+          pkill -f 'share/mixdial/mixdial.py --background'
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create "$GITHUB_REF_NAME" dist/Mixdial-x86_64.AppImage dist/Mixdial-x86_64.AppImage.zsync --title "Mixdial $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

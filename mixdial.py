@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 if "--version" in sys.argv:
     print(f"Mixdial {VERSION}")
     sys.exit(0)
@@ -443,6 +443,27 @@ def claim(take_over=False):
             pass  # it is starting or already gone
         time.sleep(0.01)
     return None
+
+
+def leave_appimage():
+    """Carry on from a copy of this file, because a running AppImage cannot be updated ("Text file busy")."""
+    copy = DATA / "mixdial/mixdial.py"
+    if not os.environ.get("APPIMAGE") or HERE == copy.parent.resolve():
+        return
+    try:
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        tmp = copy.with_suffix(".tmp")
+        tmp.write_bytes(Path(__file__).read_bytes())
+        tmp.replace(copy)
+    except OSError:
+        return  # still works from inside the AppImage
+    for fd in os.listdir("/proc/self/fd"):  # the AppImage stays mounted while anyone holds the pipe it passed us
+        try:
+            if int(fd) > 2:
+                os.set_inheritable(int(fd), False)
+        except OSError:
+            pass  # listdir's own, already closed
+    os.execv(sys.executable, [sys.executable, str(copy), "--background"])
 
 
 def run_background():
@@ -1118,6 +1139,7 @@ if __name__ == "__main__":
     if "--popup" in sys.argv:
         sys.exit(run_popup())
     if LEAN:
+        leave_appimage()
         sys.exit(run_background())
     if not Gtk:
         sys.exit(MISSING)

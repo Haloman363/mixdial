@@ -1,4 +1,5 @@
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -38,6 +39,19 @@ class Tests(unittest.TestCase):
             settles(lambda on=on: m.is_muted("game_output") == on)
         m.set_volume("no_such_output", 50)  # ignored
         self.assertFalse(m.is_muted("no_such_output"))
+
+    def test_background_lets_go_of_the_appimage(self):
+        with tempfile.TemporaryDirectory() as d:
+            held, keepalive = os.pipe()  # the AppImage runtime passes one like this
+            env = {**os.environ, "APPIMAGE": "/x.AppImage", "XDG_DATA_HOME": d, "XDG_CONFIG_HOME": d,
+                   "PULSE_SERVER": "unix:/nonexistent"}
+            process = subprocess.Popen([sys.executable, m.__file__, "--background"], env=env, pass_fds=[keepalive])
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            os.close(keepalive)
+            self.addCleanup(os.close, held)
+            self.assertTrue(select.select([held], [], [], 10)[0])  # closed by everyone
+            self.assertEqual(Path(d, "mixdial/mixdial.py").read_bytes(), Path(m.__file__).read_bytes())
 
     def test_only_one_runs(self):
         with mock.patch.object(m, "APP_ID", f"mixdial-test-{os.getpid()}"):
