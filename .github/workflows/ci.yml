@@ -10,8 +10,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pulseaudio
-      - run: pulseaudio --start --exit-idle-time=-1 && MIXDIAL_TEST_SERVER=1 /usr/bin/python3 -m unittest discover -s tests -v
+      - run: rustup update stable && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: pulseaudio --start --exit-idle-time=-1 && MIXDIAL_TEST_SERVER=1 cargo test --locked -- --test-threads=1
 
   release:  # builds and checks every time, publishes only tags
     needs: test
@@ -20,6 +22,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y zsync
       - run: |
           curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
@@ -30,9 +33,9 @@ jobs:
           cp dist/Mixdial-x86_64.AppImage /tmp/m.AppImage
           /tmp/m.AppImage --background &
           sleep 5
-          pgrep -af 'share/mixdial/mixdial.py --background'
+          pgrep -af 'share/mixdial/mixdial-background'
           cat dist/Mixdial-x86_64.AppImage > /tmp/m.AppImage
-          pkill -f 'share/mixdial/mixdial.py --background'
+          pkill -f 'share/mixdial/mixdial-background'
       - if: startsWith(github.ref, 'refs/tags/v')
         run: gh release create "$GITHUB_REF_NAME" dist/Mixdial-x86_64.AppImage dist/Mixdial-x86_64.AppImage.zsync --title "Mixdial $GITHUB_REF_NAME" --generate-notes
         env:

@@ -1,0 +1,623 @@
+import { AboutSlint, Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct Channel {
+    label: string,
+    value: int,
+    muted: bool,
+    color: color,
+    output: int,
+}
+
+export enum Page { none, welcome, preferences, about, color }
+
+global Theme {
+    out property <color> window: #222226;
+    out property <color> card: #333337;
+    out property <color> dialog: #36363a;
+    out property <color> line: #222226;
+    out property <color> text: #f2f3fa;
+    out property <color> muted: #a5a5ad;
+    out property <color> trough: #57575b;
+    out property <color> control: #47474b;
+    out property <color> hover: #525257;
+    out property <color> good: #2ee6a6;
+    out property <color> bad: #ffb454;
+    out property <color> focus: #b9a6ff;
+}
+
+component Label inherits Text {
+    color: Theme.text;
+    vertical-alignment: center;
+}
+
+// Anything that can be clicked, focused and pressed with Space or Enter.
+component Pressable inherits Rectangle {
+    in property <string> name;
+    in property <bool> enabled: true;
+    in property <color> base: Theme.control;
+    in property <color> over: Theme.hover;
+    callback clicked();
+
+    border-radius: 9px;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.focus;
+    background: touch.has-hover ? root.over : root.base;
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-action-default => { root.clicked(); }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    @children
+}
+
+component Slider inherits Rectangle {
+    in property <string> name;
+    in property <bool> enabled: true;
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <int> value;
+    in property <color> tint: transparent;
+    in property <[{at: int, label: string}]> ticks;
+    callback moved-to(int);
+
+    property <length> inset: 14px;
+    property <length> track: root.width - 2 * root.inset;
+    function position(v: int) -> length {
+        root.inset + root.track * (v - root.minimum) / (root.maximum - root.minimum)
+    }
+    function set(v: int) {
+        if clamp(v, root.minimum, root.maximum) != root.value {
+            root.moved-to(clamp(v, root.minimum, root.maximum));
+        }
+    }
+    function drag(x: length) {
+        root.set(root.snapped(round(root.minimum + (x - root.inset) / root.track * (root.maximum - root.minimum))));
+    }
+    // dragging sticks to the ticks; arrow keys give single steps
+    pure function snapped(v: int) -> int {
+        root.ticks.length > 0 && abs(v - root.ticks[0].at) <= root.reach ? root.ticks[0].at
+            : root.ticks.length > 1 && abs(v - root.ticks[1].at) <= root.reach ? root.ticks[1].at
+            : root.ticks.length > 2 && abs(v - root.ticks[2].at) <= root.reach ? root.ticks[2].at
+            : root.ticks.length > 3 && abs(v - root.ticks[3].at) <= root.reach ? root.ticks[3].at
+            : root.ticks.length > 4 && abs(v - root.ticks[4].at) <= root.reach ? root.ticks[4].at
+            : v
+    }
+    property <int> reach: (root.maximum - root.minimum) / 50;
+
+    height: 48px;
+    accessible-role: slider;
+    accessible-label: root.name;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-increment => { root.set(root.value + 1); }
+    accessible-action-decrement => { root.set(root.value - 1); }
+    accessible-action-set-value(v) => { root.set(round(v.to-float())); }
+
+    Rectangle {
+        x: root.inset;
+        y: 10px;
+        width: root.track;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.trough;
+        Rectangle {
+            x: 0;
+            width: root.position(root.value) - root.inset;
+            border-radius: 2px;
+            background: root.tint;
+        }
+    }
+    for tick in root.ticks: Rectangle {
+        x: root.position(tick.at);
+        y: 21px;
+        width: 0;
+        height: 26px;
+        Rectangle { width: 1px; height: 5px; y: 0; background: Theme.muted; }
+        text := Text {
+            // the outer labels stay inside the card
+            x: clamp(-self.width / 2, -parent.x, root.width - parent.x - self.width);
+            y: 8px;
+            text: tick.label;
+            font-size: 12px;
+            color: Theme.muted;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow { root.set(root.value - 1); return accept; }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow { root.set(root.value + 1); return accept; }
+            if event.text == Key.PageDown { root.set(root.value - 10); return accept; }
+            if event.text == Key.PageUp { root.set(root.value + 10); return accept; }
+            if event.text == Key.Home { root.set(root.minimum); return accept; }
+            if event.text == Key.End { root.set(root.maximum); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        height: 26px;
+        y: 0;
+        changed pressed => {
+            if self.pressed { root.drag(self.mouse-x); }
+        }
+        moved => { root.drag(self.mouse-x); }
+    }
+    Rectangle {
+        x: root.position(root.value) - self.width / 2;
+        y: 12px - self.height / 2;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: touch.has-hover || touch.pressed ? #ffffff : #d6d6da;
+        border-width: focus.has-focus ? 3px : 0px;
+        border-color: Theme.focus;
+    }
+}
+
+component Speaker inherits Rectangle {
+    in property <bool> muted;
+    width: 16px;
+    height: 16px;
+    Path {
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: Theme.text;
+        commands: "M 1 5.5 L 4 5.5 L 8 2 L 8 14 L 4 10.5 L 1 10.5 Z";
+    }
+    Path {
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: Theme.text;
+        stroke-width: 1.5px;
+        commands: root.muted ? "M 10.5 5.5 L 15 10.5 M 15 5.5 L 10.5 10.5"
+            : "M 10.5 5.5 C 12 7 12 9 10.5 10.5 M 12.5 3.5 C 15.3 6 15.3 10 12.5 12.5";
+    }
+}
+
+component MenuItem inherits Pressable {
+    height: 34px;
+    base: transparent;
+    Label { x: 12px; text: root.name; }
+}
+
+component Option inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> on;
+    callback toggled(bool);
+    height: 62px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Label { text: root.title; }
+            Label { text: root.subtitle; font-size: 12px; color: Theme.muted; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Pressable {
+                name: root.title;
+                width: 46px;
+                height: 26px;
+                border-radius: 13px;
+                base: root.on ? #7d5ef0 : #5c5c62;
+                over: root.on ? #8c6bff : #69696f;
+                accessible-role: switch;
+                accessible-checkable: true;
+                accessible-checked: root.on;
+                clicked => { root.toggled(!root.on); }
+                Rectangle {
+                    x: root.on ? 23px : 3px;
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: white;
+                    animate x { duration: 120ms; }
+                }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <[Channel]> channels;
+    in property <[string]> outputs;
+    in property <int> balance;
+    in property <string> headline;
+    in property <image> app-icon;
+    /// Draws the dial this many physical pixels wide. The revision only makes it run again.
+    pure callback paint-dial(int, int) -> image;
+    in property <int> revision;
+    in property <string> status;
+    in property <bool> connected;
+    in property <bool> denied;
+    in property <string> fix-command;
+    in property <string> version;
+
+    in-out property <Page> page: Page.none;
+    in property <bool> popup;
+    in property <bool> background-on;
+    in property <bool> autostart;
+    in property <string> toast;
+    in property <int> editing;  // whose color
+
+    callback balance-changed(int);
+    callback level-changed(int, int);
+    callback mute-toggled(int);
+    callback output-picked(int, int);
+    callback color-picked(int, string) -> bool;
+    callback popup-toggled(bool);
+    callback background-toggled(bool);
+    callback autostart-toggled(bool);
+    callback edit-color(int);
+    callback export();
+    callback import();
+    callback install();
+    callback welcomed();
+    callback copied();
+    callback quit();
+
+    property <bool> free: root.page == Page.none;
+    function close-page() {
+        if root.page == Page.welcome { root.welcomed(); }
+        root.page = Page.none;
+    }
+
+    title: "Mixdial";
+    icon: root.app-icon;
+    forward-focus: keys;
+    preferred-width: 460px;
+    preferred-height: 820px;
+    min-width: 380px;
+    min-height: 360px;
+    background: Theme.window;
+    default-font-size: 14px;
+
+    property <length> dial-size: 252px;
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && !root.free { root.close-page(); return accept; }
+            if event.modifiers.control && event.text == "q" { root.quit(); return accept; }
+            reject
+        }
+
+        VerticalLayout {
+            if root.denied: Rectangle {
+                background: #4d3a1d;
+                height: 46px;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 16px;
+                    spacing: 8px;
+                    Label { text: "Your user can't read the headset yet"; horizontal-stretch: 1; overflow: elide; }
+                    Pressable {
+                        name: "Copy fix command";
+                        width: 140px;
+                        enabled: root.free;
+                        clicked => { fix.select-all(); fix.copy(); root.copied(); }
+                        Label { text: parent.name; font-size: 13px; }
+                    }
+                }
+                // only here because it can copy
+                fix := TextInput { visible: false; text: root.fix-command; read-only: true; single-line: true; }
+            }
+            ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    padding: 16px;
+                    padding-top: 18px;
+                    padding-bottom: 24px;
+                    spacing: 18px;
+
+                    Image {
+                        source: root.paint-dial(root.dial-size / 1phx, root.revision);
+                        width: root.dial-size;
+                        height: root.dial-size;
+                        x: (parent.width - self.width) / 2;
+                        accessible-role: image;
+                        accessible-label: "Game and chat balance: " + root.headline;
+                    }
+                    VerticalLayout {
+                        Text {
+                            text: root.headline;
+                            horizontal-alignment: center;
+                            font-size: 29px;
+                            font-weight: 800;
+                            color: Theme.text;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 14px;
+                            for channel in root.channels: Text {
+                                text: channel.label + " " + (channel.muted ? "muted" : channel.value + "%");
+                                font-weight: 700;
+                                color: channel.color;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 14px;
+                            background: status.color.with-alpha(0.10);
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                status := Label {
+                                    text: root.status;
+                                    font-weight: 600;
+                                    color: root.connected ? Theme.good : root.denied ? Theme.bad : Theme.text;
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Label { text: "Mixer"; font-weight: 700; }
+                        Label { text: "Turn the dial, or drag a slider"; color: Theme.muted; font-size: 13px; }
+                    }
+                    Rectangle {
+                        background: Theme.card;
+                        border-radius: 12px;
+                        VerticalLayout {
+                            VerticalLayout {
+                                padding: 12px;
+                                padding-bottom: 6px;
+                                spacing: 6px;
+                                Label { text: "  Balance"; font-weight: 700; horizontal-alignment: left; }
+                                Slider {
+                                    name: "Game and chat balance";
+                                    enabled: root.free;
+                                    minimum: -100;
+                                    value: root.balance;
+                                    ticks: [
+                                        { at: -100, label: "Game" }, { at: 0, label: "Balanced" }, { at: 100, label: "Chat" }
+                                    ];
+                                    moved-to(v) => { root.balance-changed(v); }
+                                }
+                            }
+                            for channel[i] in root.channels: VerticalLayout {
+                                Rectangle { height: 1px; background: Theme.line; }
+                                VerticalLayout {
+                                    padding: 12px;
+                                    padding-bottom: 6px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        height: 34px;
+                                        Label { text: "  " + channel.label; font-weight: 700; width: 50px; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            min-width: 80px;
+                                            enabled: root.free;
+                                            model: root.outputs;
+                                            current-index: channel.output;
+                                            accessible-label: channel.label + " output";
+                                            selected => { root.output-picked(i, self.current-index); }
+                                        }
+                                        Pressable {
+                                            name: channel.label + " color";
+                                            width: 44px;
+                                            enabled: root.free;
+                                            clicked => { root.edit-color(i); root.page = Page.color; }
+                                            Rectangle {
+                                                width: 32px;
+                                                height: 22px;
+                                                border-radius: 5px;
+                                                background: channel.color;
+                                            }
+                                        }
+                                        Pressable {
+                                            name: (channel.muted ? "Unmute " : "Mute ") + channel.label;
+                                            width: 34px;
+                                            enabled: root.free;
+                                            base: channel.muted ? #6b4a2a : Theme.control;
+                                            over: channel.muted ? #7a5632 : Theme.hover;
+                                            clicked => { root.mute-toggled(i); }
+                                            Speaker { muted: channel.muted; }
+                                        }
+                                    }
+                                    Slider {
+                                        name: channel.label + " volume";
+                                        enabled: root.free;
+                                        value: channel.value;
+                                        tint: channel.color;
+                                        ticks: [
+                                            { at: 0, label: "0" }, { at: 25, label: "25" }, { at: 50, label: "50" },
+                                            { at: 75, label: "75" }, { at: 100, label: "100" }
+                                        ];
+                                        moved-to(v) => { root.level-changed(i, v); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Pressable {
+            name: "Menu";
+            x: parent.width - self.width - 12px;
+            y: (root.denied ? 46px : 0px) + 12px;
+            width: 34px;
+            height: 34px;
+            enabled: root.free;
+            base: transparent;
+            clicked => { menu.show(); }
+            for i in 3: Rectangle {
+                y: 11px + i * 5px;
+                width: 14px;
+                height: 2px;
+                background: Theme.text;
+            }
+            menu := PopupWindow {
+                x: parent.width - self.width;
+                y: parent.height + 4px;
+                width: 210px;
+                Rectangle {
+                    background: Theme.dialog;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.hover;
+                    VerticalLayout {
+                        padding: 6px;
+                        MenuItem { name: "Preferences"; clicked => { root.page = Page.preferences; } }
+                        MenuItem { name: "Export settings…"; clicked => { root.export(); } }
+                        MenuItem { name: "Import settings…"; clicked => { root.import(); } }
+                        MenuItem { name: "Add to application menu"; clicked => { root.install(); } }
+                        MenuItem { name: "Website"; clicked => { Platform.open-url("https://mixdial.haloman.meme"); } }
+                        MenuItem { name: "About Mixdial"; clicked => { root.page = Page.about; } }
+                        MenuItem { name: "Quit"; clicked => { root.quit(); } }
+                    }
+                }
+            }
+        }
+
+        if !root.free: Rectangle {
+            background: #00000090;
+            TouchArea { clicked => { root.close-page(); } }
+            Rectangle {
+                width: min(400px, parent.width - 32px);
+                height: min(content.preferred-height, parent.height - 32px);
+                background: Theme.dialog;
+                border-radius: 16px;
+                clip: true;
+                TouchArea { }  // clicks on the card do not close it
+                content := VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    Text {
+                        text: root.page == Page.welcome ? "Welcome to Mixdial" : root.page == Page.about ? "Mixdial"
+                            : root.page == Page.color ? root.channels[root.editing].label + " color" : "Preferences";
+                        horizontal-alignment: center;
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+                    if root.page == Page.welcome: Text {
+                        text: "Pick how Mixdial should behave. You can change these later in the menu.";
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    if root.page == Page.welcome || root.page == Page.preferences: Rectangle {
+                        background: #47474b80;
+                        border-radius: 12px;
+                        VerticalLayout {
+                            Option {
+                                title: "On-screen popup";
+                                subtitle: "Show the balance when you turn the dial";
+                                on: root.popup;
+                                toggled(on) => { root.popup-toggled(on); }
+                            }
+                            Rectangle { height: 1px; background: Theme.dialog; }
+                            Option {
+                                title: "Keep running when closed";
+                                subtitle: "The dial keeps working with the window shut";
+                                on: root.background-on;
+                                toggled(on) => { root.background-toggled(on); }
+                            }
+                            Rectangle { height: 1px; background: Theme.dialog; }
+                            Option {
+                                title: "Start at login";
+                                subtitle: "Starts hidden, in the background";
+                                on: root.autostart;
+                                toggled(on) => { root.autostart-toggled(on); }
+                            }
+                        }
+                    }
+                    if root.page == Page.about: VerticalLayout {
+                        spacing: 10px;
+                        for line in [
+                            "Version " + root.version, "By Haloman363. MIT licensed.", "Not affiliated with SteelSeries."
+                        ]: Text { text: line; color: Theme.muted; horizontal-alignment: center; }
+                        HorizontalLayout {
+                            alignment: center;
+                            AboutSlint { width: 170px; height: 110px; }
+                        }
+                    }
+                    if root.page == Page.color: VerticalLayout {
+                        spacing: 12px;
+                        for row in [
+                            [{ hex: "#8c6bff", color: #8c6bff }, { hex: "#5b8cff", color: #5b8cff }, { hex: "#3cc7ff", color: #3cc7ff }, { hex: "#2ee6a6", color: #2ee6a6 }, { hex: "#7ddc4f", color: #7ddc4f }, { hex: "#ffd84d", color: #ffd84d }],
+                            [{ hex: "#ffb454", color: #ffb454 }, { hex: "#ff7a59", color: #ff7a59 }, { hex: "#ff5c7a", color: #ff5c7a }, { hex: "#ff6bd6", color: #ff6bd6 }, { hex: "#c58bff", color: #c58bff }, { hex: "#f2f3fa", color: #f2f3fa }]
+                        ]: HorizontalLayout {
+                            alignment: space-between;
+                            for preset in row: Pressable {
+                                name: preset.hex;
+                                width: 46px;
+                                height: 34px;
+                                base: preset.color;
+                                over: preset.color.brighter(0.15);
+                                clicked => { root.color-picked(root.editing, preset.hex); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            hex := LineEdit {
+                                property <bool> bad;
+                                placeholder-text: "#rrggbb, then Enter";
+                                accessible-label: "Color as hex";
+                                accepted(text) => { self.bad = !root.color-picked(root.editing, text); }
+                                edited => { self.bad = false; }
+                            }
+                            Rectangle {
+                                width: 46px;
+                                border-radius: 9px;
+                                background: root.channels[root.editing].color;
+                            }
+                        }
+                        if hex.bad: Text { text: "Use six hex digits, like #8c6bff"; color: Theme.bad; font-size: 12px; }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Pressable {
+                            name: root.page == Page.welcome || root.page == Page.color ? "Done" : "Close";
+                            width: 110px;
+                            height: 34px;
+                            base: #6f4fe0;
+                            over: #7d5ef0;
+                            clicked => { root.close-page(); }
+                            Label { text: parent.name; font-weight: 600; }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.toast != "": Rectangle {
+            y: parent.height - self.height - 24px;
+            width: min(toast-text.preferred-width + 36px, parent.width - 32px);
+            height: 38px;
+            border-radius: 19px;
+            background: #101014;
+            accessible-role: text;
+            accessible-label: root.toast;
+            toast-text := Label { text: root.toast; width: parent.width - 36px; overflow: elide; horizontal-alignment: center; }
+        }
+    }
+}
