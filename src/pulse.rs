@@ -5,13 +5,16 @@
 //! answers of later versions only add fields Mixdial has no use for, and servers keep to what the client announced.
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, UCred, sendmsg};
+use rustix::process::{getgid, getpid, getuid};
 
 const VERSION: u32 = 13;
 const NONE: u32 = u32::MAX;
@@ -211,8 +214,18 @@ impl Connection {
             packet.extend(word.to_be_bytes());
         }
         packet.extend(payload);
-        self.stream.write_all(&packet)?;
+        // PulseAudio lets its own user in without the cookie, but only reliably if we say who we are
+        let sent = if command == AUTH { self.send_with_user(&packet)? } else { 0 };
+        self.stream.write_all(&packet[sent..])?;
         Ok(tag)
+    }
+
+    fn send_with_user(&self, data: &[u8]) -> io::Result<usize> {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let user = UCred { pid: getpid(), uid: getuid(), gid: getgid() };
+        control.push(SendAncillaryMessage::ScmCredentials(user));
+        Ok(sendmsg(&self.stream, &[IoSlice::new(data)], &mut control, SendFlags::NOSIGNAL)?)
     }
 
     /// The next packet: command, tag and the rest.
@@ -292,6 +305,11 @@ impl Pulse {
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
         self.connection.as_ref().map(|c| c.stream.as_fd())
+    }
+
+    /// Whether changes arrived while we waited for an answer. The file descriptor does not show those.
+    pub fn has_changes(&self) -> bool {
+        self.changes != Changes::default()
     }
 
     /// Read whatever has arrived, without waiting, and say what changed since the last call.

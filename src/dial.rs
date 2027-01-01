@@ -219,6 +219,9 @@ pub fn watch(settings: &Mutex<Settings>, report: impl Fn(Event)) -> ! {
         if let Some(left) = popup.tick() {
             wait = wait.min(left);
         }
+        if pulse.has_changes() {
+            wait = Duration::ZERO;
+        }
         // round up, so we never wake just before it is time
         let wait = Timespec::try_from(wait + Duration::from_millis(1)).unwrap_or_default();
         let (mut dial_ready, mut devices_ready) = (false, false);
