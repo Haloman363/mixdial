@@ -1,0 +1,37 @@
+[package]
+name = "mixdial"
+version = "0.5.0"
+edition = "2024"
+description = "Balance game audio against voice chat on Linux"
+license = "MIT"
+publish = false
+default-run = "mixdial"
+
+[dependencies]
+ab_glyph = "0.2"
+# Only here to load fontconfig at run time, so building needs no -dev package.
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+png = "0.18"
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
+serde_json = "1"
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
+x11rb = { version = "0.13", features = ["randr", "resource_manager", "shape"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+# Quick builds while working: cargo build --profile quick
+[profile.quick]
+inherits = "release"
+strip = false
+lto = false
+codegen-units = 16
+incremental = true
+opt-level = 1
+panic = "unwind"  # like tests, so both share one build
